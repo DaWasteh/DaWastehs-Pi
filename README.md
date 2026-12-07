@@ -166,10 +166,12 @@ per-model launch setting; the extension only asks for a model ID.
   from `GET /api/v1/models`, marking the active model (●), runnable ones (○),
   non-runnable entries (✗) with AutoTuner's reason, and MoE/QSA capability
   badges when advertised (AutoTuner ≥ 5.7.3). `status`, `models`,
-  `switch <id> [--runtime <id>] [--restart]`, `settings [id]`,
+  `switch <id> [--runtime <id>] [--restart]`, `last`, `settings [id]`,
   `set <key=value ...> [--model <id>] [--restart]`, `reset [id] [--restart]`,
   `stop`, `runtimes`, `refresh`, `health`, and `help` are the subcommands; a
-  successful switch also activates the model in Pi. `runtimes` lists the
+  successful switch also activates the model in Pi. `last` reloads the last
+  AutoTuner model started interactively, and the interactive switcher tags it
+  with `[zuletzt]` while idle. `runtimes` lists the
   llama-server builds AutoTuner knows (● active, ◆ toolbar default, ✗
   unavailable with reason); normal `/model` and bare `/autotuner switch <id>`
   never pass a `runtime_id` so the toolbar selection stays under user control.
@@ -195,6 +197,16 @@ per-model launch setting; the extension only asks for a model ID.
   opens while the provider is unconfigured and on every session start, and the
   provider is re-registered with the real token right after the refresh, so no
   Pi restart or `/autotuner refresh` is needed once AutoTuner is running.
+- **Remember last AutoTuner model (v3.8).** Whenever an AutoTuner model is
+  started interactively (via `/autotuner`, `/autotuner switch`, `/model`, or a
+  chat request), `autotuner.ts` records its model ID in the local gitignored
+  `~/.pi/agent/autotuner-state.json`. The next fresh interactive Pi startup or
+  `/new` restores that model automatically when AutoTuner is reachable (without
+  pre-warming llama-server before the first prompt, and without overriding
+  headless subagents, resumed sessions, or explicit `--model`/`--provider` CLI
+  flags). Switching back to a non-AutoTuner provider clears auto-restore while
+  keeping the model ID available for `/autotuner last`; setting
+  `AUTOTUNER_RESTORE_LAST_MODEL=0` disables automatic startup restoration.
 - **Unload on quit.** A model that this Pi process loaded through the gateway is
   stopped again (`POST /api/v1/stop`, bounded to 10 s) when Pi quits. Session
   switches (`/new`, `/resume`, `/fork`, `/reload`) keep it, a model that was
@@ -318,6 +330,12 @@ at most 900 bytes. This leaves framing margin while conservatively staying below
 `customPrompt`/`appendSystemPrompt` has higher precedence and is never truncated;
 tool schemas and chat framing are separate provider input. The old v2.4 model
 benchmark was not rerun or relabeled as v2.7 evidence.
+
+Since v3.8, `resources_discover` checks directory existence before returning
+global, Hermes, or project-memory skill paths and compares the home directory
+case-insensitively on Windows, preventing false `skill path does not exist`
+startup warnings when launching Pi from `%USERPROFILE%` or projects without
+project-scoped skills.
 
 ## Complex work and session branches
 

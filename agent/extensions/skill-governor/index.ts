@@ -200,12 +200,22 @@ export default function skillGovernor(pi: ExtensionAPI): void {
     routeAdded.clear();
   };
 
+  const samePath = (left: string, right: string): boolean => {
+    const a = resolve(left);
+    const b = resolve(right);
+    return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+  };
+
   const projectNameForCwd = async (cwd: string): Promise<string | undefined> => {
     const normalized = resolve(cwd);
-    if (normalized === resolve(homedir()) || dirname(normalized) === normalized) return undefined;
+    if (samePath(normalized, homedir()) || dirname(normalized) === normalized) return undefined;
     try {
       const result = await pi.exec("git", ["-C", cwd, "rev-parse", "--show-toplevel"], { timeout: 3000 });
-      if (result.code === 0 && result.stdout.trim()) return basename(resolve(result.stdout.trim()));
+      if (result.code === 0 && result.stdout.trim()) {
+        const repoRoot = resolve(result.stdout.trim());
+        if (samePath(repoRoot, homedir()) || dirname(repoRoot) === repoRoot) return undefined;
+        return basename(repoRoot);
+      }
     } catch {
       // A non-repository cwd uses its directory name as the project-memory key.
     }
@@ -279,11 +289,16 @@ export default function skillGovernor(pi: ExtensionAPI): void {
   });
 
   pi.on("resources_discover", async (event) => {
-    const roots = [join(agentDir, "skills")];
+    const roots: string[] = [];
+    const globalSkills = join(agentDir, "skills");
+    try { await access(globalSkills); roots.push(globalSkills); } catch { /* optional */ }
     const hermes = join(agentDir, "pi-hermes-memory", "skills");
     try { await access(hermes); roots.push(hermes); } catch { /* optional */ }
     const projectName = await projectNameForCwd(event.cwd);
-    if (projectName) roots.push(join(agentDir, "projects-memory", projectName, "skills"));
+    if (projectName) {
+      const projectSkills = join(agentDir, "projects-memory", projectName, "skills");
+      try { await access(projectSkills); roots.push(projectSkills); } catch { /* optional */ }
+    }
     return { skillPaths: roots };
   });
 

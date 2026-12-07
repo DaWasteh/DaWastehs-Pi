@@ -26,7 +26,12 @@
  * Credentials are re-read whenever Pi opens `/model` while unconfigured and on
  * every session start, so AutoTuner may be started after Pi. A model that this
  * Pi process loaded is unloaded again when Pi quits (not on /new, /resume,
- * /fork or /reload); AUTOTUNER_UNLOAD_ON_EXIT=0 keeps it running.
+ * /fork or /reload); AUTOTUNER_UNLOAD_ON_EXIT=0 keeps it running. The last
+ * AutoTuner model started interactively is remembered in
+ * `<PI_CODING_AGENT_DIR|~/.pi/agent>/autotuner-state.json` and restored on the
+ * next fresh interactive startup or `/new` (lazy-loaded on first request) until
+ * the user switches back to another provider; AUTOTUNER_RESTORE_LAST_MODEL=0
+ * disables automatic startup restoration.
  *
  * Token policy: AutoTuner advertises a fixed `max_tokens` (16384) that
  * reasoning and the answer would share. This provider ignores it and lets Pi
@@ -38,7 +43,8 @@
  * AUTOTUNER_THINKING_BUDGET=hard keeps llama-server's cut, =off sends nothing.
  *
  * `/autotuner` offers an interactive switcher plus status, models, switch,
- * settings, set, reset, stop, runtimes, refresh, health and help subcommands.
+ * last, settings, set, reset, stop, runtimes, refresh, health and help
+ * subcommands.
  */
 
 import type {
@@ -48,10 +54,10 @@ import type {
 	ProviderModelConfig,
 } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
-import { readFile, stat } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 export const PROVIDER_ID = "autotuner";
 const PROVIDER_NAME = "AutoTuner";
@@ -62,7 +68,9 @@ const PLACEHOLDER_KEY = "autotuner-not-configured";
 const STATUS_KEY = "autotuner";
 const SIDECAR_FILE = "control_api.json";
 const SETTINGS_FILE = "autotuner_settings.json";
+const STATE_FILE = "autotuner-state.json";
 const MAX_SIDECAR_BYTES = 64 * 1024;
+const MAX_STATE_BYTES = 16 * 1024;
 const MAX_SETTINGS_BYTES = 512 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_CATALOGUE_ENTRIES = 10_000;
@@ -87,6 +95,7 @@ const SUBCOMMANDS: AutocompleteItem[] = [
 	{ value: "status", label: "status", description: "Gateway- und Modellstatus anzeigen" },
 	{ value: "models", label: "models", description: "Alle erkannten Modelle mit Lauffähigkeit auflisten" },
 	{ value: "switch", label: "switch", description: "switch <model-id> [--runtime <id>] [--restart]: Modell über AutoTuner laden" },
+	{ value: "last", label: "last", description: "Zuletzt über AutoTuner gestartetes Modell laden" },
 	{ value: "settings", label: "settings", description: "settings [model-id]: AutoTuner-Tuning, Speicher & Limits anzeigen" },
 	{ value: "set", label: "set", description: "set <key=value ...> [--model <id>] [--restart]: AutoTuner-Setting setzen" },
 	{ value: "reset", label: "reset", description: "reset [model-id] [--restart]: Custom-Slot auf Auto zurücksetzen" },
@@ -258,6 +267,107 @@ async function readSettingsCredentials(dataDir: string): Promise<StoredCredentia
 /** True unless AUTOTUNER_UNLOAD_ON_EXIT is set to 0/false/no/off. */
 export function unloadOnExit(env: NodeJS.ProcessEnv = process.env): boolean {
 	return envBool(env.AUTOTUNER_UNLOAD_ON_EXIT) !== false;
+}
+
+/** True unless AUTOTUNER_RESTORE_LAST_MODEL is set to 0/false/no/off. */
+export function restoreLastModelEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+	return envBool(env.AUTOTUNER_RESTORE_LAST_MODEL) !== false;
+}
+
+export interface PersistedAutoTunerState {
+	schema: 1;
+	/** Last AutoTuner model ID successfully started interactively. */
+	lastModelId: string;
+	/**
+	 * True when the last active model choice in Pi was an AutoTuner model,
+	 * so fresh interactive startups and `/new` restore it automatically.
+	 * Cleared when the user switches to a non-AutoTuner provider.
+	 */
+	restoreOnStart: boolean;
+	updatedAt: number;
+}
+
+export function stateFilePath(env: NodeJS.ProcessEnv = process.env): string {
+	const agentDir = env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
+	return join(agentDir, STATE_FILE);
+}
+
+export function parsePersistedState(raw: string): PersistedAutoTunerState | undefined {
+	let value: unknown;
+	try {
+		value = JSON.parse(raw);
+	} catch {
+		return undefined;
+	}
+	if (!value || typeof value !== "object") return undefined;
+	const record = value as Record<string, unknown>;
+	if (record.schema !== undefined && record.schema !== 1) return undefined;
+	if (typeof record.lastModelId !== "string" || !record.lastModelId.trim()) return undefined;
+	const restoreOnStart = typeof record.restoreOnStart === "boolean" ? record.restoreOnStart : true;
+	const updatedAt = typeof record.updatedAt === "number" && Number.isFinite(record.updatedAt) ? record.updatedAt : 0;
+	return { schema: 1, lastModelId: record.lastModelId.trim(), restoreOnStart, updatedAt };
+}
+
+export async function readPersistedState(env: NodeJS.ProcessEnv = process.env): Promise<PersistedAutoTunerState | undefined> {
+	const path = stateFilePath(env);
+	try {
+		const info = await stat(path);
+		if (!info.isFile() || info.size > MAX_STATE_BYTES) return undefined;
+		return parsePersistedState(await readFile(path, "utf8"));
+	} catch {
+		return undefined;
+	}
+}
+
+export async function writePersistedState(
+	next: PersistedAutoTunerState,
+	env: NodeJS.ProcessEnv = process.env,
+): Promise<void> {
+	const path = stateFilePath(env);
+	const payload = `${JSON.stringify(next, null, 2)}\n`;
+	try {
+		await mkdir(dirname(path), { recursive: true });
+		const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
+		await writeFile(tmp, payload, "utf8");
+		try {
+			await rename(tmp, path);
+		} catch {
+			await writeFile(path, payload, "utf8");
+			await rm(tmp, { force: true }).catch(() => undefined);
+		}
+	} catch {
+		// Persistence is best effort; never fail a model switch on disk errors.
+	}
+}
+
+export function hasExplicitCliModelOverride(argv: readonly string[] = process.argv.slice(2)): boolean {
+	for (const arg of argv) {
+		if (arg === "--") break;
+		if (
+			arg === "--model" ||
+			arg === "--provider" ||
+			arg === "--models" ||
+			arg.startsWith("--model=") ||
+			arg.startsWith("--provider=") ||
+			arg.startsWith("--models=")
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function hasExistingSessionHistory(ctx: ExtensionContext): boolean {
+	try {
+		const entries = ctx.sessionManager?.getEntries?.();
+		if (!Array.isArray(entries) || entries.length === 0) return false;
+		// Fresh Pi sessions already contain bootstrap model_change and
+		// thinking_level_change entries before session_start fires; only
+		// persisted messages mark an existing/resumed conversation.
+		return entries.some((entry) => entry?.type === "message");
+	} catch {
+		return false;
+	}
 }
 
 export async function resolveGateway(env: NodeJS.ProcessEnv = process.env): Promise<GatewayConfig> {
@@ -928,7 +1038,12 @@ function formatLaunchLine(launch: GatewayLaunch | null | undefined): string | un
 	return parts.length > 0 ? parts.join(" · ") : undefined;
 }
 
-export function formatStatus(status: GatewayStatus, gateway: GatewayConfig, names: Map<string, string>): string {
+export function formatStatus(
+	status: GatewayStatus,
+	gateway: GatewayConfig,
+	names: Map<string, string>,
+	lastModelId?: string,
+): string {
 	const lines: string[] = [];
 	const label = (id: string | null) => (id ? names.get(id) ?? id : "–");
 	if (status.status === "loading") {
@@ -941,6 +1056,7 @@ export function formatStatus(status: GatewayStatus, gateway: GatewayConfig, name
 		lines.push(`● AutoTuner bereit: ${label(status.active_model)}${since}`);
 	} else {
 		lines.push("○ AutoTuner: kein Modell aktiv");
+		if (lastModelId) lines.push(`Zuletzt ${label(lastModelId)}`);
 	}
 	lines.push(`Gateway ${gateway.root} · Quelle ${gateway.source}`);
 	if (status.backend_url) lines.push(`llama-server ${status.backend_url}${status.alias ? ` · Alias ${status.alias}` : ""}`);
@@ -1032,7 +1148,11 @@ export function formatRuntimes(payload: RuntimesResponse): string[] {
 	});
 }
 
-export function formatCatalogue(models: CatalogueModel[], activeId: string | null | undefined): string[] {
+export function formatCatalogue(
+	models: CatalogueModel[],
+	activeId: string | null | undefined,
+	lastId?: string,
+): string[] {
 	return models.map((model) => {
 		const marker = model.id === activeId ? "●" : model.runnable ? "○" : "✗";
 		const context = formatContext(model.context_window);
@@ -1044,8 +1164,9 @@ export function formatCatalogue(models: CatalogueModel[], activeId: string | nul
 		const extras = [context ? `ctx ${context}` : "", model.quant ?? "", moe, qsa, model.reasoning ? "thinking" : ""]
 			.filter(Boolean)
 			.join(", ");
+		const lastTag = lastId && model.id === lastId && model.id !== activeId ? " [zuletzt]" : "";
 		const reason = !model.runnable && model.unavailable_reason ? ` — ${model.unavailable_reason}` : "";
-		return `${marker} ${model.name}${extras ? ` (${extras})` : ""}${reason}`;
+		return `${marker} ${model.name}${extras ? ` (${extras})` : ""}${lastTag}${reason}`;
 	});
 }
 
@@ -1164,6 +1285,12 @@ interface GatewayState {
 	models: ProviderModelConfig[];
 	/** Last model AutoTuner confirmed as active through this extension. */
 	knownActive: string | undefined;
+	/** Last AutoTuner model persisted across restarts. */
+	lastModelId: string | undefined;
+	/** Whether fresh startups and /new should restore lastModelId. */
+	restoreOnStart: boolean;
+	/** Guard so startup restoration does not pre-warm llama-server eagerly. */
+	restoringStartupModel: boolean;
 	/** Launch snapshot of the active model when reported by AutoTuner ≥ 5.3.9 / 5.7.3. */
 	activeLaunch: GatewayLaunch | undefined;
 	switching: SwitchJob | undefined;
@@ -1321,10 +1448,21 @@ function switchModel(
 		signal: controller.signal,
 		timeoutMs: SWITCH_TIMEOUT_MS,
 	})
-		.then((status) => {
-			state.knownActive = status.active_model ?? modelId;
+		.then(async (status) => {
+			const activeId = status.active_model ?? modelId;
+			state.knownActive = activeId;
 			state.activeLaunch = status.launch ?? undefined;
 			state.lastError = undefined;
+			if (ctx.hasUI) {
+				state.lastModelId = activeId;
+				state.restoreOnStart = true;
+				await writePersistedState({
+					schema: 1,
+					lastModelId: activeId,
+					restoreOnStart: true,
+					updatedAt: Date.now(),
+				});
+			}
 			// A model that was already active before this request (started from
 			// AutoTuner's GUI or by another client) is not ours to unload on quit.
 			const activeSince = typeof status.active_since === "number" ? status.active_since * 1000 : undefined;
@@ -1383,16 +1521,44 @@ async function activateInPi(pi: ExtensionAPI, ctx: ExtensionCommandContext, mode
 	return pi.setModel(model);
 }
 
+async function restoreLastModel(
+	pi: ExtensionAPI,
+	state: GatewayState,
+	ctx: ExtensionContext,
+	modelId: string,
+): Promise<boolean> {
+	let model = ctx.modelRegistry.find(PROVIDER_ID, modelId);
+	if (!model && state.models.some((entry) => entry.id === modelId)) {
+		try {
+			await ctx.modelRegistry.refresh({ providers: [PROVIDER_ID], allowNetwork: false });
+		} catch {
+			// Best effort; fall through to the second lookup.
+		}
+		model = ctx.modelRegistry.find(PROVIDER_ID, modelId);
+	}
+	if (!model) return false;
+	state.restoringStartupModel = true;
+	try {
+		return await pi.setModel(model);
+	} finally {
+		state.restoringStartupModel = false;
+	}
+}
+
 const USAGE = [
-	"Verwendung: /autotuner [status|models|switch <model-id> [--runtime <id>] [--restart]|settings [model-id]|set <key=value ...> [--model <id>] [--restart]|reset [model-id] [--restart]|stop|runtimes|refresh|health|help]",
+	"Verwendung: /autotuner [status|models|switch <model-id> [--runtime <id>] [--restart]|last|settings [model-id]|set <key=value ...> [--model <id>] [--restart]|reset [model-id] [--restart]|stop|runtimes|refresh|health|help]",
 	"Ohne Argument öffnet sich die Modellauswahl; /model listet dieselben Modelle unter dem Provider AutoTuner.",
 ].join("\n");
 
 export default async function (pi: ExtensionAPI) {
+	const persistedOnLoad = await readPersistedState();
 	const state: GatewayState = {
 		gateway: { root: `http://127.0.0.1:${DEFAULT_PORT}`, token: "", enabled: undefined, source: "default" },
 		models: [],
 		knownActive: undefined,
+		lastModelId: persistedOnLoad?.lastModelId,
+		restoreOnStart: persistedOnLoad?.restoreOnStart ?? false,
+		restoringStartupModel: false,
 		activeLaunch: undefined,
 		switching: undefined,
 		lastError: undefined,
@@ -1403,11 +1569,35 @@ export default async function (pi: ExtensionAPI) {
 	// refusal returns instantly and discovery is capped at DISCOVERY_TIMEOUT_MS.
 	await connect(pi, state);
 
-	pi.on("session_start", async (_event, ctx) => {
+	pi.on("session_start", async (event, ctx) => {
 		if (state.shuttingDown) return;
+		const persisted = await readPersistedState();
+		if (persisted) {
+			state.lastModelId = persisted.lastModelId;
+			state.restoreOnStart = persisted.restoreOnStart;
+		}
 		if (!isConfigured(state.gateway) || state.models.length === 0) {
 			// AutoTuner may have been started or its API enabled after Pi loaded.
 			await connect(pi, state);
+		}
+		const reason = event?.reason;
+		const shouldRestore =
+			ctx.hasUI &&
+			restoreLastModelEnabled() &&
+			(reason === "startup" || reason === "new") &&
+			state.restoreOnStart &&
+			!!state.lastModelId &&
+			ctx.model?.provider !== PROVIDER_ID &&
+			!(reason === "startup" && hasExplicitCliModelOverride()) &&
+			!hasExistingSessionHistory(ctx) &&
+			isConfigured(state.gateway) &&
+			state.models.length > 0;
+		if (shouldRestore && state.lastModelId) {
+			const restored = await restoreLastModel(pi, state, ctx, state.lastModelId);
+			if (restored) {
+				notifySafe(ctx, `AutoTuner: letztes Modell wiederhergestellt (${modelName(state, state.lastModelId)}).`, "info");
+				return;
+			}
 		}
 		if (ctx.model?.provider !== PROVIDER_ID || !ctx.hasUI) return;
 		if (!isConfigured(state.gateway)) {
@@ -1418,7 +1608,19 @@ export default async function (pi: ExtensionAPI) {
 	});
 
 	pi.on("model_select", async (event, ctx) => {
-		if (event.model.provider !== PROVIDER_ID) return;
+		if (event.model.provider !== PROVIDER_ID) {
+			if (ctx.hasUI && event.source !== "restore" && state.restoreOnStart && state.lastModelId) {
+				state.restoreOnStart = false;
+				await writePersistedState({
+					schema: 1,
+					lastModelId: state.lastModelId,
+					restoreOnStart: false,
+					updatedAt: Date.now(),
+				});
+			}
+			return;
+		}
+		if (state.restoringStartupModel) return;
 		if (!isConfigured(state.gateway)) {
 			notifySafe(ctx, setupHint(state.gateway), "warning");
 			return;
@@ -1526,7 +1728,7 @@ export default async function (pi: ExtensionAPI) {
 							state.knownActive = undefined;
 							state.activeLaunch = undefined;
 						}
-						ctx.ui.notify(formatStatus(status, state.gateway, names), "info");
+						ctx.ui.notify(formatStatus(status, state.gateway, names, state.lastModelId), "info");
 					} catch (error) {
 						ctx.ui.notify(describeError(error, state.gateway), "error");
 					}
@@ -1630,6 +1832,16 @@ export default async function (pi: ExtensionAPI) {
 					return;
 				}
 
+				case "last": {
+					const targetId = state.lastModelId ?? (await readPersistedState())?.lastModelId;
+					if (!targetId) {
+						ctx.ui.notify("AutoTuner: Noch kein zuletzt gestartetes Modell gespeichert.", "warning");
+						return;
+					}
+					await switchAndActivate(targetId);
+					return;
+				}
+
 				case "switch":
 				case "load":
 				case "use": {
@@ -1670,7 +1882,7 @@ export default async function (pi: ExtensionAPI) {
 				ctx.ui.notify("AutoTuner meldet keine Modelle. Läuft der Modell-Scan noch?", "warning");
 				return;
 			}
-			const choices = formatCatalogue(catalogue, activeId);
+			const choices = formatCatalogue(catalogue, activeId, state.lastModelId);
 			const choice = await ctx.ui.select("AutoTuner-Modell wählen", choices);
 			if (!choice) return;
 			const selected = catalogue[choices.indexOf(choice)];

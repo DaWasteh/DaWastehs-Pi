@@ -245,18 +245,22 @@ async function withEnv(values, run) {
 	}
 }
 
-const ENV_KEYS = ["AUTOTUNER_API_URL", "AUTOTUNER_API_KEY", "AUTOTUNER_CONTROL_API_KEY", "AUTOTUNER_CONTROL_API_PORT", "AUTOTUNER_CONTROL_API_ENABLED", "AUTOTUNER_DATA_DIR"];
-// Every test isolates the AutoTuner data directory so the developer's real
-// ~/.autotuner (sidecar, 36 MB settings file) never influences the outcome.
+const ENV_KEYS = ["AUTOTUNER_API_URL", "AUTOTUNER_API_KEY", "AUTOTUNER_CONTROL_API_KEY", "AUTOTUNER_CONTROL_API_PORT", "AUTOTUNER_CONTROL_API_ENABLED", "AUTOTUNER_DATA_DIR", "AUTOTUNER_RESTORE_LAST_MODEL", "PI_CODING_AGENT_DIR"];
+// Every test isolates both the AutoTuner data directory and Pi's agent dir so
+// the developer's real ~/.autotuner and ~/.pi/agent/autotuner-state.json never
+// influence (or get modified by) tests.
 const EMPTY_DATA_DIR = await mkdtemp(join(tmpdir(), "autotuner-ext-empty-data-"));
+const EMPTY_AGENT_DIR = await mkdtemp(join(tmpdir(), "autotuner-ext-empty-agent-"));
 process.on("exit", () => {
-	try {
-		rmSync(EMPTY_DATA_DIR, { recursive: true, force: true });
-	} catch {
-		// best effort
+	for (const dir of [EMPTY_DATA_DIR, EMPTY_AGENT_DIR]) {
+		try {
+			rmSync(dir, { recursive: true, force: true });
+		} catch {
+			// best effort
+		}
 	}
 });
-const cleanEnv = { ...Object.fromEntries(ENV_KEYS.map((key) => [key, undefined])), AUTOTUNER_DATA_DIR: EMPTY_DATA_DIR };
+const cleanEnv = { ...Object.fromEntries(ENV_KEYS.map((key) => [key, undefined])), AUTOTUNER_DATA_DIR: EMPTY_DATA_DIR, PI_CODING_AGENT_DIR: EMPTY_AGENT_DIR };
 
 test("credential discovery prefers the sidecar, scans the large settings file without JSON.parse, and honours disabled flags", async () => {
 	const { parseSettingsCredentials, parseSidecar, resolveGateway, isConfigured, normalizeRoot } = await import("../extensions/autotuner.ts");
@@ -877,5 +881,129 @@ test("refreshModels recovers seamlessly when AutoTuner regenerates its bearer to
 	} finally {
 		await gateway.close();
 		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("remembers last AutoTuner model across restarts and /new, supports /autotuner last, and yields when switching to cloud", async () => {
+	const gateway = await startFakeGateway();
+	const agentDir = await mkdtemp(join(tmpdir(), "autotuner-ext-state-"));
+	try {
+		const module = await import("../extensions/autotuner.ts");
+		const env = { ...cleanEnv, AUTOTUNER_API_URL: gateway.root, AUTOTUNER_API_KEY: TOKEN, PI_CODING_AGENT_DIR: agentDir };
+		const qwen = { provider: "autotuner", id: "qwen3.8-27b", name: "Qwen3.8 27B" };
+		const gemma = { provider: "autotuner", id: "gemma-4-31b", name: "Gemma 4 31B" };
+
+		// Helper parses & validates persisted state and CLI override flags safely.
+		assert.equal(module.parsePersistedState("not json"), undefined);
+		assert.equal(module.parsePersistedState('{"schema":2,"lastModelId":"x"}'), undefined);
+		assert.equal(module.parsePersistedState('{"schema":1,"lastModelId":""}'), undefined);
+		assert.equal(module.hasExplicitCliModelOverride(["--model", "gpt-6-astra"]), true);
+		assert.equal(module.hasExplicitCliModelOverride(["--provider=openai-codex"]), true);
+		assert.equal(module.hasExplicitCliModelOverride(["--models", "a,b"]), true);
+		assert.equal(module.hasExplicitCliModelOverride(["--", "--model", "ignored"]), false);
+		assert.equal(module.hasExplicitCliModelOverride([]), false);
+
+		// Session 1: User starts Qwen via /autotuner switch; state is persisted.
+		await withEnv(env, async () => {
+			const first = fakePi();
+			await module.default(first.api);
+			const { ctx, registry } = fakeContext();
+			registry.set("autotuner/qwen3.8-27b", qwen);
+			await first.commands.get("autotuner").handler("switch qwen3.8-27b", ctx);
+			const saved = await module.readPersistedState();
+			assert.equal(saved?.lastModelId, "qwen3.8-27b");
+			assert.equal(saved?.restoreOnStart, true);
+		});
+
+		// Session 2: Fresh Pi startup restores Qwen lazily (no eager /api/v1/switch call).
+		await withEnv(env, async () => {
+			const switchesBefore = gateway.calls.filter((c) => c.path === "/api/v1/switch").length;
+			const second = fakePi();
+			// Emulate real Pi: pi.setModel emits model_select synchronously/async.
+			second.api.setModel = async (model) => {
+				second.setModelCalls.push(model);
+				await second.handlers.get("model_select")({ type: "model_select", model, previousModel: undefined, source: "set" }, ctx);
+				return true;
+			};
+			await module.default(second.api);
+			const { ctx, notifications, registry } = fakeContext({
+				model: { provider: "openai-codex", id: "gpt-6-astra" },
+				// Real fresh Pi 1.8 sessions already carry bootstrap model/thinking entries before session_start.
+				sessionManager: {
+					getEntries: () => [
+						{ type: "model_change", provider: "openai-codex", modelId: "gpt-6-astra" },
+						{ type: "thinking_level_change", thinkingLevel: "high" },
+					],
+				},
+			});
+			registry.set("autotuner/qwen3.8-27b", qwen);
+			await second.handlers.get("session_start")({ type: "session_start", reason: "startup" }, ctx);
+			assert.deepEqual(second.setModelCalls, [qwen]);
+			assert.equal(gateway.calls.filter((c) => c.path === "/api/v1/switch").length, switchesBefore, "startup restore must not eagerly pre-warm llama-server");
+			assert.ok(notifications.some((entry) => entry.level === "info" && /wiederhergestellt.*Qwen3\.8 27B/.test(entry.message)));
+
+			// /new also restores the last AutoTuner model cleanly.
+			second.setModelCalls.length = 0;
+			await second.handlers.get("session_start")({ type: "session_start", reason: "new" }, ctx);
+			assert.deepEqual(second.setModelCalls, [qwen]);
+
+			// Resumed sessions, sessions with existing history, headless sessions, and opt-out are never overridden.
+			second.setModelCalls.length = 0;
+			await second.handlers.get("session_start")({ type: "session_start", reason: "resume" }, ctx);
+			await second.handlers.get("session_start")({ type: "session_start", reason: "startup" }, { ...ctx, hasUI: false });
+			await second.handlers.get("session_start")({ type: "session_start", reason: "startup" }, { ...ctx, sessionManager: { getEntries: () => [{ type: "message" }] } });
+			await withEnv({ AUTOTUNER_RESTORE_LAST_MODEL: "0" }, () =>
+				second.handlers.get("session_start")({ type: "session_start", reason: "startup" }, ctx),
+			);
+			assert.deepEqual(second.setModelCalls, []);
+
+			// Switching explicitly back to a cloud model clears restoreOnStart while retaining lastModelId.
+			await second.handlers.get("model_select")({ type: "model_select", model: { provider: "openai-codex", id: "gpt-6-astra" }, previousModel: qwen, source: "set" }, ctx);
+			const afterCloud = await module.readPersistedState();
+			assert.equal(afterCloud?.lastModelId, "qwen3.8-27b");
+			assert.equal(afterCloud?.restoreOnStart, false);
+		});
+
+		// Session 3: After switching to cloud, startup stays on cloud, but /autotuner status, picker, and `last` still know Qwen.
+		await withEnv(env, async () => {
+			gateway.state.active = null;
+			const third = fakePi();
+			await module.default(third.api);
+			const { ctx, notifications, registry } = fakeContext({
+				model: { provider: "openai-codex", id: "gpt-6-astra" },
+				// Real fresh Pi 1.8 sessions already carry bootstrap model/thinking entries before session_start.
+				sessionManager: {
+					getEntries: () => [
+						{ type: "model_change", provider: "openai-codex", modelId: "gpt-6-astra" },
+						{ type: "thinking_level_change", thinkingLevel: "high" },
+					],
+				},
+			});
+			registry.set("autotuner/qwen3.8-27b", qwen);
+			registry.set("autotuner/gemma-4-31b", gemma);
+			await third.handlers.get("session_start")({ type: "session_start", reason: "startup" }, ctx);
+			assert.deepEqual(third.setModelCalls, [], "startup stays on cloud default after user switched away from AutoTuner");
+
+			const command = third.commands.get("autotuner");
+			await command.handler("status", ctx);
+			assert.match(notifications.at(-1).message, /Zuletzt Qwen3\.8 27B/);
+
+			let seenChoices = [];
+			ctx.ui.select = async (_title, choices) => {
+				seenChoices = choices;
+				return undefined;
+			};
+			await command.handler("", ctx);
+			assert.ok(seenChoices.some((line) => line.includes("Qwen3.8 27B") && line.includes("[zuletzt]")));
+
+			await command.handler("last", ctx);
+			assert.equal(gateway.state.active, "qwen3.8-27b");
+			assert.deepEqual(third.setModelCalls, [qwen]);
+			const afterLast = await module.readPersistedState();
+			assert.equal(afterLast?.restoreOnStart, true);
+		});
+	} finally {
+		await gateway.close();
+		await rm(agentDir, { recursive: true, force: true });
 	}
 });

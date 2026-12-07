@@ -175,12 +175,25 @@ test("historical benchmark keeps its v2.4 scorer isolated from current governor 
   assert.doesNotMatch(source, /(?:import|require)\s*(?:\([^)]*)?["'][^"']*extensions[\\/]skill-governor[\\/]policy(?:\.ts)?["']/);
 });
 
-test("resources discovery includes project memory and headless local sessions keep configured tools", async () => {
+test("resources discovery skips nonexistent skill paths, ignores home case-variants, and keeps headless local tools", async () => {
   const root = await setup(); const { mock, restore } = await loadGovernor(root, "discover");
   try {
-    await mkdir(join(root, "pi-hermes-memory", "skills"), { recursive: true }); const cloud = context(root, { provider: "openai", id: "cloud" }); await start(mock, cloud);
-    const home = await mock.handlers.get("resources_discover")({ cwd: homedir() }); assert.equal(home.skillPaths.some((path) => path.includes("projects-memory")), false);
-    const project = await mock.handlers.get("resources_discover")({ cwd: join(root, "DemoProject") }); assert.ok(project.skillPaths.some((path) => path.endsWith(join("projects-memory", "DemoProject", "skills"))));
+    await mkdir(join(root, "skills"), { recursive: true });
+    await mkdir(join(root, "pi-hermes-memory", "skills"), { recursive: true });
+    const cloud = context(root, { provider: "openai", id: "cloud" }); await start(mock, cloud);
+    const homeBase = homedir().split(/[\\/]/).filter(Boolean).at(-1);
+    if (homeBase) await mkdir(join(root, "projects-memory", homeBase, "skills"), { recursive: true });
+    const home = await mock.handlers.get("resources_discover")({ cwd: homedir() });
+    assert.equal(home.skillPaths.some((path) => path.includes("projects-memory")), false);
+    if (process.platform === "win32") {
+      const lowerHome = await mock.handlers.get("resources_discover")({ cwd: homedir().toLowerCase() });
+      assert.equal(lowerHome.skillPaths.some((path) => path.includes("projects-memory")), false, "Windows case-variant of homedir must not map to projects-memory/<user>");
+    }
+    const missingProject = await mock.handlers.get("resources_discover")({ cwd: join(root, "MissingProject") });
+    assert.equal(missingProject.skillPaths.some((path) => path.includes("MissingProject")), false, "nonexistent project skill directories must not be returned");
+    await mkdir(join(root, "projects-memory", "DemoProject", "skills"), { recursive: true });
+    const project = await mock.handlers.get("resources_discover")({ cwd: join(root, "DemoProject") });
+    assert.ok(project.skillPaths.some((path) => path.endsWith(join("projects-memory", "DemoProject", "skills"))));
     const headless = context(root, { provider: "ollama", id: "local" }, false); await mock.handlers.get("session_start")({}, headless); assert.ok(mock.active.includes("write"));
   } finally { restore(); await rm(root, { recursive: true, force: true }); }
 });
