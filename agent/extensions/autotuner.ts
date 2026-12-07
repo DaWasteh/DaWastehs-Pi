@@ -38,7 +38,7 @@
  * AUTOTUNER_THINKING_BUDGET=hard keeps llama-server's cut, =off sends nothing.
  *
  * `/autotuner` offers an interactive switcher plus status, models, switch,
- * stop, runtimes, refresh, health and help subcommands.
+ * settings, set, reset, stop, runtimes, refresh, health and help subcommands.
  */
 
 import type {
@@ -86,13 +86,29 @@ const COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 const SUBCOMMANDS: AutocompleteItem[] = [
 	{ value: "status", label: "status", description: "Gateway- und Modellstatus anzeigen" },
 	{ value: "models", label: "models", description: "Alle erkannten Modelle mit Lauffähigkeit auflisten" },
-	{ value: "switch", label: "switch", description: "switch <model-id>: Modell über AutoTuner laden und aktivieren" },
+	{ value: "switch", label: "switch", description: "switch <model-id> [--runtime <id>] [--restart]: Modell über AutoTuner laden" },
+	{ value: "settings", label: "settings", description: "settings [model-id]: AutoTuner-Tuning, Speicher & Limits anzeigen" },
+	{ value: "set", label: "set", description: "set <key=value ...> [--model <id>] [--restart]: AutoTuner-Setting setzen" },
+	{ value: "reset", label: "reset", description: "reset [model-id] [--restart]: Custom-Slot auf Auto zurücksetzen" },
 	{ value: "stop", label: "stop", description: "API-verwalteten llama-server stoppen" },
 	{ value: "runtimes", label: "runtimes", description: "Verfügbare llama-server-Builds (Runtimes) auflisten" },
 	{ value: "refresh", label: "refresh", description: "Zugangsdaten neu lesen und Modellliste aktualisieren" },
 	{ value: "health", label: "health", description: "Erreichbarkeit des Gateways ohne Token prüfen" },
 	{ value: "help", label: "help", description: "Verwendung anzeigen" },
 ];
+/**
+ * Error codes emitted by AutoTuner after it already stopped the previously
+ * active llama-server (v5.4.9+). Only these clear our cached active-model
+ * state; pre-stop rejections leave the previous server running untouched.
+ */
+const POST_STOP_FAILURE_CODES = new Set([
+	"launch_failed",
+	"launch_exception",
+	"stop_timeout",
+	"switch_timeout",
+	"backend_exited",
+	"backend_unavailable",
+]);
 
 // ---------------------------------------------------------------------------
 // Gateway configuration
@@ -322,7 +338,7 @@ function errorFromBody(status: number, body: unknown): AutoTunerApiError {
 
 export function gatewayRequest<T = unknown>(
 	gateway: Pick<GatewayConfig, "root" | "token">,
-	method: "GET" | "POST",
+	method: "GET" | "POST" | "PATCH" | "PUT",
 	path: string,
 	options: RequestOptions = {},
 ): Promise<T> {
@@ -405,6 +421,70 @@ function toApiError(error: unknown): AutoTunerApiError {
 // ---------------------------------------------------------------------------
 // Gateway payloads
 
+export interface GatewayLaunch {
+	ctx_size?: number | null;
+	gpu_layers?: number | null;
+	threads?: number | null;
+	batch_threads?: number | null;
+	batch?: number | null;
+	ubatch?: number | null;
+	kv_type_k?: string | null;
+	kv_type_v?: string | null;
+	flash_attention?: string | null;
+	spec_type?: string | null;
+	draft_n_max?: number | null;
+	main_gpu?: number | null;
+	tensor_split?: string | null;
+	parallel?: number | null;
+	thinking?: boolean | null;
+	profile?: string | null;
+	performance_target?: string | null;
+	mode?: string | null;
+	load_mode?: string | null;
+	n_cpu_moe?: number | null;
+	port?: number | null;
+	/** Additive fields since AutoTuner 5.7.3. */
+	expert_used_count?: number | null;
+	expert_used_count_default?: number | null;
+	indexer_top_k?: number | null;
+	indexer_top_k_default?: number | null;
+	indexer_kpool?: number | null;
+	yarn_attn_factor?: number | null;
+	reasoning_effort?: string | null;
+	reasoning_format?: string | null;
+	reasoning_budget?: number | null;
+	reasoning_budget_message?: string | null;
+	reasoning_preserve?: boolean | null;
+	moe_cache_mib?: number | null;
+	moe_cache_host_mib?: number | null;
+	moe_cache_cpu_share?: number | null;
+	swa_full?: boolean | null;
+	backend_sampling?: boolean | null;
+	kv_unified?: string | null;
+	chat_agent?: string | null;
+	no_warmup?: boolean | null;
+	sleep_idle_seconds?: number | null;
+	rope_scaling?: boolean | null;
+	rope_scale_factor?: number | null;
+}
+
+export interface GatewayMemoryPool {
+	total_used_gb?: number | null;
+	free_capacity_gb?: number | null;
+	hardware_total_gb?: number | null;
+	headroom_gb?: number | null;
+	overflow?: boolean | null;
+}
+
+export interface GatewayMemory {
+	unified_memory?: boolean | null;
+	vram?: GatewayMemoryPool | null;
+	ram?: GatewayMemoryPool | null;
+	unified_total_used_gb?: number | null;
+	unified_capacity_gb?: number | null;
+	disk_backed_moe_gb?: number | null;
+}
+
 export interface GatewayStatus {
 	status: "idle" | "loading" | "ready" | string;
 	active_model: string | null;
@@ -418,14 +498,23 @@ export interface GatewayStatus {
 	alias?: string | null;
 	active_runtime?: string | null;
 	default_runtime_id?: string | null;
-	runtime?: { id?: string; label?: string; backend?: string; build?: string } | null;
+	pid?: number | null;
+	runtime?: { id?: string; label?: string; backend?: string; build?: string; build_number?: number | null; build_info?: string | null } | null;
+	/** Additive tuning & memory snapshots since AutoTuner 5.3.9 / 5.7.3. */
+	launch?: GatewayLaunch | null;
+	memory?: GatewayMemory | null;
 }
 
 export interface GatewayRuntime {
 	id: string;
 	label?: string;
 	backend?: string;
-	build?: string;
+	build?: string | null;
+	build_number?: number | null;
+	build_info?: string | null;
+	is_default?: boolean;
+	available?: boolean;
+	unavailable_reason?: string;
 }
 
 interface RuntimesResponse {
@@ -444,9 +533,38 @@ export interface CatalogueModel {
 	path: string;
 	runnable: boolean;
 	unavailable_reason: string;
-	size_bytes?: number;
-	quant?: string;
-	family?: string;
+	size_bytes?: number | null;
+	quant?: string | null;
+	params_b?: number | null;
+	family?: string | null;
+	architecture?: string | null;
+	default_runtime_id?: string | null;
+	/** MoE / sparse-attention capabilities since AutoTuner 5.7.3. */
+	is_moe?: boolean;
+	expert_count?: number | null;
+	expert_used_count_default?: number | null;
+	expert_used_count_overridable?: boolean;
+	indexer_top_k_default?: number | null;
+	indexer_kpool?: number | null;
+}
+
+export interface GatewaySettingsSnapshot {
+	model_id: string;
+	model_name?: string;
+	architecture?: string | null;
+	profile?: string;
+	runtime_id?: string | null;
+	performance_target?: string;
+	profile_slot?: string;
+	mode?: "auto" | "manual" | string;
+	pins?: Record<string, unknown>;
+	values?: Record<string, unknown>;
+	launch_options?: Record<string, unknown>;
+	memory?: GatewayMemory | null;
+	capabilities?: Record<string, unknown>;
+	command_preview?: string[];
+	restarted?: boolean;
+	status?: GatewayStatus;
 }
 
 interface CatalogueResponse extends Partial<GatewayStatus> {
@@ -546,13 +664,38 @@ interface ChatMessage {
  * response so a runaway reasoning phase still ends in an answer instead of
  * stopReason "length". "hard" keeps pi-ai's cut; "off" sends no budget at all.
  * Thinking level "max" gets the safety net only.
+ *
+ * When AutoTuner v5.7.3+ reports the active launch snapshot (`activeLaunch`),
+ * its saved reasoning controls remain authoritative: an explicit server-side
+ * thinking-off (`thinking: false`, `reasoning_effort: "off"`, or
+ * `reasoning_budget: 0`) omits both the soft guidance and the hard field; a
+ * smaller VRAM-fitted `ctx_size` tightens the safety net so it triggers inside
+ * the real llama-server context; and an explicit server `reasoning_budget > 0`
+ * is never raised by the safety net.
  */
-export function applyThinkingPolicy(payload: unknown, mode: ThinkingBudgetMode, level?: string): unknown {
+export function applyThinkingPolicy(
+	payload: unknown,
+	mode: ThinkingBudgetMode,
+	level?: string,
+	activeLaunch?: GatewayLaunch,
+): unknown {
 	if (!payload || typeof payload !== "object") return undefined;
 	const request = payload as ChatPayload;
 	if (typeof request.thinking_budget_tokens !== "number" || mode === "hard") return undefined;
 	const { thinking_budget_tokens: budget, ...rest } = request;
 	if (mode === "off") return rest;
+	const serverEffort = typeof activeLaunch?.reasoning_effort === "string" ? activeLaunch.reasoning_effort.trim().toLowerCase() : "";
+	const serverBudget =
+		typeof activeLaunch?.reasoning_budget === "number" && Number.isFinite(activeLaunch.reasoning_budget)
+			? Math.floor(activeLaunch.reasoning_budget)
+			: undefined;
+	const serverThinkingDisabled =
+		activeLaunch?.thinking === false || serverEffort === "off" || serverEffort === "none" || serverBudget === 0;
+	if (serverThinkingDisabled) {
+		// Respect AutoTuner's saved thinking-off setting instead of injecting
+		// contradictory reasoning guidance or overriding --reasoning-budget 0.
+		return rest;
+	}
 	const result: ChatPayload = { ...rest };
 	if (level !== "max") {
 		const guidance = thinkingGuidance(budget, level);
@@ -568,9 +711,25 @@ export function applyThinkingPolicy(payload: unknown, mode: ThinkingBudgetMode, 
 		}
 		result.messages = messages;
 	}
-	const maxTokens = typeof rest.max_tokens === "number" && Number.isFinite(rest.max_tokens) ? rest.max_tokens : undefined;
-	if (maxTokens !== undefined && maxTokens > ANSWER_RESERVE_TOKENS * 2) {
-		result.thinking_budget_tokens = Math.floor(maxTokens) - ANSWER_RESERVE_TOKENS;
+	const rawMaxTokens = typeof rest.max_tokens === "number" && Number.isFinite(rest.max_tokens) ? rest.max_tokens : undefined;
+	const launchCtx =
+		typeof activeLaunch?.ctx_size === "number" && Number.isFinite(activeLaunch.ctx_size) && activeLaunch.ctx_size >= 1024
+			? Math.floor(activeLaunch.ctx_size)
+			: undefined;
+	const ceiling =
+		rawMaxTokens !== undefined && launchCtx !== undefined
+			? Math.min(Math.floor(rawMaxTokens), launchCtx)
+			: rawMaxTokens !== undefined
+				? Math.floor(rawMaxTokens)
+				: undefined;
+	if (ceiling !== undefined && ceiling > ANSWER_RESERVE_TOKENS * 2) {
+		const safetyNet = ceiling - ANSWER_RESERVE_TOKENS;
+		// When AutoTuner configured a tighter server-side --reasoning-budget,
+		// omit thinking_budget_tokens so llama-server enforces AutoTuner's own
+		// budget and --reasoning-budget-message unchanged.
+		if (serverBudget === undefined || serverBudget < 0 || serverBudget > safetyNet) {
+			result.thinking_budget_tokens = safetyNet;
+		}
 	}
 	return result;
 }
@@ -605,6 +764,51 @@ export async function fetchCatalogue(
 	return { models, status };
 }
 
+export async function fetchSettings(
+	gateway: GatewayConfig,
+	modelId?: string,
+	signal?: AbortSignal,
+): Promise<GatewaySettingsSnapshot> {
+	const path = modelId ? `/api/v1/models/${encodeURIComponent(modelId)}/settings` : "/api/v1/settings";
+	return gatewayRequest<GatewaySettingsSnapshot>(gateway, "GET", path, {
+		signal,
+		timeoutMs: CONTROL_TIMEOUT_MS,
+	});
+}
+
+export async function updateSettings(
+	gateway: GatewayConfig,
+	patch: Record<string, unknown>,
+	options: { modelId?: string; restart?: boolean; signal?: AbortSignal } = {},
+): Promise<GatewaySettingsSnapshot> {
+	const { modelId, restart = false, signal } = options;
+	const path = modelId ? `/api/v1/models/${encodeURIComponent(modelId)}/settings` : "/api/v1/settings";
+	const body: Record<string, unknown> = { ...patch };
+	if (restart) {
+		body.restart = true;
+		body.timeout_s = SWITCH_TIMEOUT_S;
+	}
+	return gatewayRequest<GatewaySettingsSnapshot>(gateway, "PATCH", path, {
+		body,
+		signal,
+		timeoutMs: restart ? SWITCH_TIMEOUT_MS : CONTROL_TIMEOUT_MS,
+	});
+}
+
+export async function resetSettings(
+	gateway: GatewayConfig,
+	options: { modelId?: string; restart?: boolean; signal?: AbortSignal } = {},
+): Promise<GatewaySettingsSnapshot> {
+	const { modelId, restart = false, signal } = options;
+	const path = modelId ? `/api/v1/models/${encodeURIComponent(modelId)}/settings/reset` : "/api/v1/settings/reset";
+	const body: Record<string, unknown> = restart ? { restart: true, timeout_s: SWITCH_TIMEOUT_S } : {};
+	return gatewayRequest<GatewaySettingsSnapshot>(gateway, "POST", path, {
+		body,
+		signal,
+		timeoutMs: restart ? SWITCH_TIMEOUT_MS : CONTROL_TIMEOUT_MS,
+	});
+}
+
 // ---------------------------------------------------------------------------
 // Presentation helpers
 
@@ -622,6 +826,24 @@ export function describeError(error: unknown, gateway?: GatewayConfig): string {
 				return "Das aktive Modell bearbeitet noch Requests; der Wechsel wird nach deren Ende wiederholt.";
 			case "autotuner_busy":
 				return "AutoTuner ist durch einen exklusiven Benchmark- oder OCR-Lauf belegt; den Wechsel später erneut versuchen.";
+			case "hardware_pending":
+				return "AutoTuner erkennt noch die Hardware/GPUs; bitte kurz warten und erneut versuchen.";
+			case "shutting_down":
+				return "AutoTuner wird gerade beendet.";
+			case "runtime_unavailable":
+				return `Die angeforderte llama-server-Runtime ist nicht verfügbar: ${error.message}`;
+			case "unsupported_setting":
+				return `Einstellung wird von diesem Modell oder llama-server-Build nicht unterstützt: ${error.message}`;
+			case "settings_unavailable":
+				return "Die AutoTuner-Settings-API ist nicht verfügbar (erfordert AutoTuner ≥ v5.7.3).";
+			case "config_failed":
+				return `AutoTuner konnte keine Konfiguration für das Modell berechnen: ${error.message}`;
+			case "launch_failed":
+				return `AutoTuner konnte das Modell nicht starten: ${error.message}`;
+			case "backend_exited":
+				return `llama-server hat sich beim Laden beendet: ${error.message}`;
+			case "stop_timeout":
+				return "Der bisherige llama-server hat sich nicht rechtzeitig beendet (stop_timeout).";
 			case "switch_timeout":
 				return `AutoTuner hat den Modellstart nicht innerhalb von ${SWITCH_TIMEOUT_S} s abgeschlossen (Timeout).`;
 			default:
@@ -650,6 +872,62 @@ function formatContext(tokens: number | undefined): string {
 	return tokens >= 1024 ? `${Math.round(tokens / 1024)}k` : String(tokens);
 }
 
+function formatGb(value: number | null | undefined): string {
+	return typeof value === "number" && Number.isFinite(value) ? value.toFixed(1) : "?";
+}
+
+function formatMemoryLine(memory: GatewayMemory | null | undefined): string | undefined {
+	if (!memory) return undefined;
+	const parts: string[] = [];
+	if (memory.unified_memory) {
+		parts.push(
+			`Unified ${formatGb(memory.unified_total_used_gb)}/${formatGb(memory.unified_capacity_gb)} GB${memory.vram?.overflow || memory.ram?.overflow ? " ⚠ Overflow" : ""}`,
+		);
+	} else {
+		if (memory.vram && typeof memory.vram.total_used_gb === "number") {
+			const cap = memory.vram.free_capacity_gb ?? memory.vram.hardware_total_gb;
+			parts.push(`VRAM ${formatGb(memory.vram.total_used_gb)}/${formatGb(cap)} GB${memory.vram.overflow ? " ⚠ Overflow" : ""}`);
+		}
+		if (memory.ram && typeof memory.ram.total_used_gb === "number" && memory.ram.total_used_gb > 0) {
+			const cap = memory.ram.free_capacity_gb ?? memory.ram.hardware_total_gb;
+			parts.push(`RAM ${formatGb(memory.ram.total_used_gb)}/${formatGb(cap)} GB${memory.ram.overflow ? " ⚠ Overflow" : ""}`);
+		}
+	}
+	if (typeof memory.disk_backed_moe_gb === "number" && memory.disk_backed_moe_gb > 0) {
+		parts.push(`SSD-MoE ${formatGb(memory.disk_backed_moe_gb)} GB`);
+	}
+	return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
+function formatLaunchLine(launch: GatewayLaunch | null | undefined): string | undefined {
+	if (!launch) return undefined;
+	const parts: string[] = [];
+	if (typeof launch.ctx_size === "number" && launch.ctx_size > 0) parts.push(`ctx ${formatContext(launch.ctx_size)}`);
+	if (launch.kv_type_k || launch.kv_type_v) {
+		const kv = launch.kv_type_k && launch.kv_type_v && launch.kv_type_k !== launch.kv_type_v ? `${launch.kv_type_k}/${launch.kv_type_v}` : (launch.kv_type_k ?? launch.kv_type_v);
+		if (kv) parts.push(`KV ${kv}`);
+	}
+	if (launch.performance_target) parts.push(`Target ${launch.performance_target}`);
+	if (typeof launch.expert_used_count === "number" && launch.expert_used_count > 0) {
+		parts.push(`Experts ${launch.expert_used_count}`);
+	}
+	if (typeof launch.indexer_top_k === "number" && launch.indexer_top_k > 0) {
+		parts.push(`QSA ${launch.indexer_top_k}`);
+	}
+	if (typeof launch.yarn_attn_factor === "number" && launch.yarn_attn_factor > 0) {
+		parts.push(`YaRN ${launch.yarn_attn_factor}`);
+	}
+	if (launch.thinking === false || launch.reasoning_effort === "off") {
+		parts.push("Thinking off");
+	} else if (launch.reasoning_effort && launch.reasoning_effort !== "auto") {
+		parts.push(`Reasoning ${launch.reasoning_effort}`);
+	}
+	if (typeof launch.reasoning_budget === "number" && launch.reasoning_budget >= 0) {
+		parts.push(`Budget ${launch.reasoning_budget}`);
+	}
+	return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
 export function formatStatus(status: GatewayStatus, gateway: GatewayConfig, names: Map<string, string>): string {
 	const lines: string[] = [];
 	const label = (id: string | null) => (id ? names.get(id) ?? id : "–");
@@ -668,9 +946,70 @@ export function formatStatus(status: GatewayStatus, gateway: GatewayConfig, name
 	if (status.backend_url) lines.push(`llama-server ${status.backend_url}${status.alias ? ` · Alias ${status.alias}` : ""}`);
 	const runtimeLabel = status.runtime?.label ?? status.active_runtime;
 	if (runtimeLabel) lines.push(`Build ${runtimeLabel}${status.runtime?.backend ? ` (${status.runtime.backend})` : ""}`);
+	const launchLine = formatLaunchLine(status.launch);
+	if (launchLine) lines.push(`Tuning ${launchLine}`);
+	const memoryLine = formatMemoryLine(status.memory);
+	if (memoryLine) lines.push(`Speicher ${memoryLine}`);
 	if (typeof status.inflight_requests === "number" && status.inflight_requests > 0) {
 		lines.push(`${status.inflight_requests} laufende Requests`);
 	}
+	return lines.join("\n");
+}
+
+export function formatSettings(snapshot: GatewaySettingsSnapshot): string {
+	const lines: string[] = [];
+	const title = snapshot.model_name || snapshot.model_id;
+	const headerBits = [
+		snapshot.mode ? `Mode ${snapshot.mode}` : "",
+		snapshot.profile_slot ? `Slot ${snapshot.profile_slot}` : "",
+		snapshot.performance_target ? `Target ${snapshot.performance_target}` : "",
+		snapshot.runtime_id ? `Build ${snapshot.runtime_id}` : "",
+	].filter(Boolean);
+	lines.push(`⚙ ${title}${headerBits.length > 0 ? ` (${headerBits.join(" · ")})` : ""}`);
+	const vals = snapshot.values ?? {};
+	const core: string[] = [];
+	if (typeof vals.ctx === "number") core.push(`ctx ${formatContext(vals.ctx)}`);
+	if (typeof vals.cache_k === "string" || typeof vals.cache_v === "string") {
+		const k = String(vals.cache_k ?? "");
+		const v = String(vals.cache_v ?? "");
+		core.push(`KV ${k && v && k !== v ? `${k}/${v}` : k || v}`);
+	}
+	if (typeof vals.ngl === "number") core.push(`ngl ${vals.ngl}`);
+	if (typeof vals.n_cpu_moe === "number" && vals.n_cpu_moe > 0) core.push(`n_cpu_moe ${vals.n_cpu_moe}`);
+	if (typeof vals.load_mode === "string" && vals.load_mode) core.push(`load ${vals.load_mode}`);
+	if (core.length > 0) lines.push(`Basis ${core.join(" · ")}`);
+
+	const advanced: string[] = [];
+	if (typeof vals.expert_used_count === "number" && vals.expert_used_count > 0) {
+		advanced.push(`expert_used_count=${vals.expert_used_count}`);
+	}
+	if (typeof vals.indexer_top_k === "number" && vals.indexer_top_k > 0) {
+		advanced.push(`indexer_top_k=${vals.indexer_top_k}`);
+	}
+	if (typeof vals.yarn_attn_factor === "number" && vals.yarn_attn_factor > 0) {
+		advanced.push(`yarn_attn_factor=${vals.yarn_attn_factor}`);
+	}
+	if (typeof vals.reasoning === "string") advanced.push(`reasoning=${vals.reasoning}`);
+	if (typeof vals.think_budget === "number" && vals.think_budget >= 0) {
+		advanced.push(`think_budget=${vals.think_budget}`);
+	}
+	if (typeof vals.think_budget_message === "string" && vals.think_budget_message) {
+		advanced.push(`think_budget_message="${vals.think_budget_message}"`);
+	}
+	if (typeof vals.reasoning_preserve === "boolean") {
+		advanced.push(`reasoning_preserve=${vals.reasoning_preserve}`);
+	}
+	if (typeof vals.moe_cache_mib === "number" && vals.moe_cache_mib > 0) {
+		advanced.push(`moe_cache_mib=${vals.moe_cache_mib}`);
+	}
+	if (typeof vals.moe_cache_host_mib === "number" && vals.moe_cache_host_mib > 0) {
+		advanced.push(`moe_cache_host_mib=${vals.moe_cache_host_mib}`);
+	}
+	if (advanced.length > 0) lines.push(`Controls ${advanced.join(" · ")}`);
+
+	const memoryLine = formatMemoryLine(snapshot.memory);
+	if (memoryLine) lines.push(`Speicher ${memoryLine}`);
+	if (snapshot.restarted === true) lines.push("↻ Aktives Modell mit neuen Einstellungen neu gestartet.");
 	return lines.join("\n");
 }
 
@@ -679,9 +1018,17 @@ export function formatRuntimes(payload: RuntimesResponse): string[] {
 		? payload.runtimes.filter((entry): entry is GatewayRuntime => !!entry && typeof entry === "object" && typeof (entry as GatewayRuntime).id === "string")
 		: [];
 	return runtimes.map((runtime) => {
-		const marker = runtime.id === payload.active_runtime ? "●" : runtime.id === payload.default_runtime_id ? "◆" : "○";
+		const unavailable = runtime.available === false;
+		const marker = unavailable
+			? "✗"
+			: runtime.id === payload.active_runtime
+				? "●"
+				: runtime.id === payload.default_runtime_id
+					? "◆"
+					: "○";
 		const extras = [runtime.backend ?? "", runtime.build ?? ""].filter(Boolean).join(", ");
-		return `${marker} ${runtime.label ?? runtime.id}${extras ? ` (${extras})` : ""} — ${runtime.id}`;
+		const reason = unavailable && runtime.unavailable_reason ? ` (${runtime.unavailable_reason})` : "";
+		return `${marker} ${runtime.label ?? runtime.id}${extras ? ` (${extras})` : ""} — ${runtime.id}${reason}`;
 	});
 }
 
@@ -689,7 +1036,12 @@ export function formatCatalogue(models: CatalogueModel[], activeId: string | nul
 	return models.map((model) => {
 		const marker = model.id === activeId ? "●" : model.runnable ? "○" : "✗";
 		const context = formatContext(model.context_window);
-		const extras = [context ? `ctx ${context}` : "", model.quant ?? "", model.reasoning ? "thinking" : ""]
+		const moe =
+			model.is_moe && typeof model.expert_used_count_default === "number" && model.expert_used_count_default > 0 && typeof model.expert_count === "number" && model.expert_count > 0
+				? `MoE ${model.expert_used_count_default}/${model.expert_count}`
+				: "";
+		const qsa = typeof model.indexer_top_k_default === "number" && model.indexer_top_k_default > 0 ? `QSA ${model.indexer_top_k_default}` : "";
+		const extras = [context ? `ctx ${context}` : "", model.quant ?? "", moe, qsa, model.reasoning ? "thinking" : ""]
 			.filter(Boolean)
 			.join(", ");
 		const reason = !model.runnable && model.unavailable_reason ? ` — ${model.unavailable_reason}` : "";
@@ -697,11 +1049,112 @@ export function formatCatalogue(models: CatalogueModel[], activeId: string | nul
 	});
 }
 
+/** Tokenizes CLI-style arguments while respecting single/double quotes. */
+function splitCommandTokens(input: string): string[] {
+	const tokens: string[] = [];
+	let current = "";
+	let quote: "'" | '"' | null = null;
+	for (let i = 0; i < input.length; i++) {
+		const ch = input[i];
+		if (quote) {
+			if (ch === "\\" && quote === '"' && i + 1 < input.length) {
+				current += input[++i];
+			} else if (ch === quote) {
+				quote = null;
+			} else {
+				current += ch;
+			}
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+		} else if (/\s/.test(ch)) {
+			if (current.length > 0) {
+				tokens.push(current);
+				current = "";
+			}
+		} else {
+			current += ch;
+		}
+	}
+	if (current.length > 0) tokens.push(current);
+	return tokens;
+}
+
+function coerceSettingValue(raw: string): unknown {
+	const lower = raw.toLowerCase();
+	if (lower === "true") return true;
+	if (lower === "false") return false;
+	if (lower === "null") return null;
+	if (/^-?\d+$/.test(raw)) {
+		const num = Number(raw);
+		if (Number.isSafeInteger(num)) return num;
+	}
+	if (/^-?\d+\.\d+$/.test(raw)) {
+		const num = Number(raw);
+		if (Number.isFinite(num)) return num;
+	}
+	return raw;
+}
+
+export function parseSetArgs(raw: string): { modelId?: string; restart: boolean; patch: Record<string, unknown> } {
+	const tokens = splitCommandTokens(raw);
+	let modelId: string | undefined;
+	let restart = false;
+	const patch: Record<string, unknown> = {};
+	for (let i = 0; i < tokens.length; i++) {
+		const token = tokens[i];
+		if (token === "--restart") {
+			restart = true;
+		} else if (token === "--model" && i + 1 < tokens.length) {
+			modelId = tokens[++i];
+		} else if (token.startsWith("--model=")) {
+			modelId = token.slice("--model=".length);
+		} else {
+			const eq = token.indexOf("=");
+			if (eq <= 0) {
+				throw new Error(`Ungültiges Argument "${token}". Erwartet key=value (z. B. expert_used_count=12 think_budget=4096 --restart).`);
+			}
+			const key = token.slice(0, eq).trim();
+			const value = token.slice(eq + 1);
+			if (!key) {
+				throw new Error(`Leerer Einstellungsname in "${token}".`);
+			}
+			patch[key] = coerceSettingValue(value);
+		}
+	}
+	return { modelId, restart, patch };
+}
+
+export function parseSwitchArgs(raw: string): { target: string; runtimeId?: string; forceRestart: boolean } {
+	const tokens = splitCommandTokens(raw);
+	const positionals: string[] = [];
+	let runtimeId: string | undefined;
+	let forceRestart = false;
+	for (let i = 0; i < tokens.length; i++) {
+		const token = tokens[i];
+		if (token === "--restart" || token === "--force-restart") {
+			forceRestart = true;
+		} else if ((token === "--runtime" || token === "--runtime-id") && i + 1 < tokens.length) {
+			runtimeId = tokens[++i];
+		} else if (token.startsWith("--runtime=")) {
+			runtimeId = token.slice("--runtime=".length);
+		} else if (token.startsWith("--runtime-id=")) {
+			runtimeId = token.slice("--runtime-id=".length);
+		} else {
+			positionals.push(token);
+		}
+	}
+	return { target: positionals.join(" "), runtimeId: runtimeId?.trim() || undefined, forceRestart };
+}
+
 // ---------------------------------------------------------------------------
 // Extension state and behaviour
 
 interface SwitchJob {
 	modelId: string;
+	runtimeId?: string;
+	forceRestart?: boolean;
 	promise: Promise<GatewayStatus>;
 	controller: AbortController;
 }
@@ -711,6 +1164,8 @@ interface GatewayState {
 	models: ProviderModelConfig[];
 	/** Last model AutoTuner confirmed as active through this extension. */
 	knownActive: string | undefined;
+	/** Launch snapshot of the active model when reported by AutoTuner ≥ 5.3.9 / 5.7.3. */
+	activeLaunch: GatewayLaunch | undefined;
 	switching: SwitchJob | undefined;
 	lastError: string | undefined;
 	shuttingDown: boolean;
@@ -755,12 +1210,34 @@ function registerGateway(pi: ExtensionAPI, state: GatewayState): void {
 			}
 			// Throwing keeps the previously registered list and surfaces the reason
 			// in the selector instead of silently emptying the provider.
-			const models = await fetchModels(state.gateway, context.signal);
+			let models: ProviderModelConfig[];
+			try {
+				models = await fetchModels(state.gateway, context.signal);
+			} catch (error) {
+				if (error instanceof AutoTunerApiError && error.code === "unauthorised") {
+					// AutoTuner immediately rewrites control_api.json when the token
+					// is regenerated; re-read once and retry seamlessly if it changed.
+					const refreshed = await resolveGateway().catch(() => undefined);
+					if (
+						refreshed &&
+						isConfigured(refreshed) &&
+						(refreshed.token !== state.gateway.token || refreshed.root !== state.gateway.root)
+					) {
+						state.gateway = refreshed;
+						reregister = true;
+						models = await fetchModels(state.gateway, context.signal);
+					} else {
+						throw error;
+					}
+				} else {
+					throw error;
+				}
+			}
 			state.models = models;
 			state.lastError = undefined;
 			if (reregister) {
-				// The live registration still carries the placeholder key. Re-register
-				// after this refresh has published its list, not in the middle of it.
+				// The live registration still carries the previous/placeholder key.
+				// Re-register after this refresh has published its list, not in the middle of it.
 				setTimeout(() => registerGateway(pi, state), 0);
 			}
 			return models;
@@ -787,6 +1264,7 @@ async function connect(
 	if (!isConfigured(state.gateway)) {
 		state.models = [];
 		state.knownActive = undefined;
+		state.activeLaunch = undefined;
 		state.lastError = undefined;
 		registerGateway(pi, state);
 		return { configured: false, reachable: false, count: 0 };
@@ -803,24 +1281,49 @@ async function connect(
 	}
 }
 
+interface SwitchOptions {
+	runtimeId?: string;
+	forceRestart?: boolean;
+	settings?: Record<string, unknown>;
+}
+
 /**
- * Asks AutoTuner to activate a model. Idempotent on the server: an already
- * active model answers immediately, a model that is loading joins the wait.
+ * Asks AutoTuner to activate a model. Idempotent on the server when no
+ * settings/forceRestart are passed: an already active model answers
+ * immediately, a model that is loading joins the wait.
  */
-function switchModel(state: GatewayState, ctx: ExtensionContext, modelId: string): Promise<GatewayStatus> {
-	if (state.switching?.modelId === modelId) return state.switching.promise;
+function switchModel(
+	state: GatewayState,
+	ctx: ExtensionContext,
+	modelId: string,
+	options: SwitchOptions = {},
+): Promise<GatewayStatus> {
+	const { runtimeId, forceRestart = false, settings } = options;
+	if (
+		!forceRestart &&
+		!settings &&
+		state.switching?.modelId === modelId &&
+		(state.switching.runtimeId ?? "") === (runtimeId ?? "")
+	) {
+		return state.switching.promise;
+	}
 	if (state.switching) state.switching.controller.abort();
 	const controller = new AbortController();
 	const label = modelName(state, modelId);
 	const startedAt = Date.now();
 	setStatusSafe(ctx, `⏳ AutoTuner lädt ${label} …`);
+	const body: Record<string, unknown> = { model_id: modelId, timeout_s: SWITCH_TIMEOUT_S };
+	if (runtimeId) body.runtime_id = runtimeId;
+	if (forceRestart) body.force_restart = true;
+	if (settings && Object.keys(settings).length > 0) body.settings = settings;
 	const promise = gatewayRequest<GatewayStatus>(state.gateway, "POST", "/api/v1/switch", {
-		body: { model_id: modelId, timeout_s: SWITCH_TIMEOUT_S },
+		body,
 		signal: controller.signal,
 		timeoutMs: SWITCH_TIMEOUT_MS,
 	})
 		.then((status) => {
 			state.knownActive = status.active_model ?? modelId;
+			state.activeLaunch = status.launch ?? undefined;
 			state.lastError = undefined;
 			// A model that was already active before this request (started from
 			// AutoTuner's GUI or by another client) is not ours to unload on quit.
@@ -831,6 +1334,11 @@ function switchModel(state: GatewayState, ctx: ExtensionContext, modelId: string
 			return status;
 		})
 		.catch((error: unknown) => {
+			if (error instanceof AutoTunerApiError && POST_STOP_FAILURE_CODES.has(error.code)) {
+				// AutoTuner already stopped the previous llama-server before failing.
+				state.knownActive = undefined;
+				state.activeLaunch = undefined;
+			}
 			if (!(error instanceof AutoTunerApiError && error.code === "aborted")) {
 				state.lastError = describeError(error, state.gateway);
 				notifySafe(ctx, `❌ ${state.lastError}`, "error");
@@ -841,7 +1349,7 @@ function switchModel(state: GatewayState, ctx: ExtensionContext, modelId: string
 			if (state.switching?.promise === promise) state.switching = undefined;
 			setStatusSafe(ctx, undefined);
 		});
-	state.switching = { modelId, promise, controller };
+	state.switching = { modelId, runtimeId, forceRestart, promise, controller };
 	return promise;
 }
 
@@ -876,7 +1384,7 @@ async function activateInPi(pi: ExtensionAPI, ctx: ExtensionCommandContext, mode
 }
 
 const USAGE = [
-	"Verwendung: /autotuner [status|models|switch <model-id>|stop|runtimes|refresh|health|help]",
+	"Verwendung: /autotuner [status|models|switch <model-id> [--runtime <id>] [--restart]|settings [model-id]|set <key=value ...> [--model <id>] [--restart]|reset [model-id] [--restart]|stop|runtimes|refresh|health|help]",
 	"Ohne Argument öffnet sich die Modellauswahl; /model listet dieselben Modelle unter dem Provider AutoTuner.",
 ].join("\n");
 
@@ -885,6 +1393,7 @@ export default async function (pi: ExtensionAPI) {
 		gateway: { root: `http://127.0.0.1:${DEFAULT_PORT}`, token: "", enabled: undefined, source: "default" },
 		models: [],
 		knownActive: undefined,
+		activeLaunch: undefined,
 		switching: undefined,
 		lastError: undefined,
 		shuttingDown: false,
@@ -931,7 +1440,7 @@ export default async function (pi: ExtensionAPI) {
 			// visible during a long load and reports failures before the request.
 			await switchModel(state, ctx, modelId).catch(() => undefined);
 		}
-		return applyThinkingPolicy(event.payload, thinkingBudgetMode(), ctx.thinkingLevel);
+		return applyThinkingPolicy(event.payload, thinkingBudgetMode(), ctx.thinkingLevel, state.activeLaunch);
 	});
 
 	pi.on("session_shutdown", async (event) => {
@@ -953,11 +1462,13 @@ export default async function (pi: ExtensionAPI) {
 		description: "AutoTuner: Modelle über die Control-API anzeigen, laden und wechseln",
 		getArgumentCompletions(prefix) {
 			const trimmed = prefix.trimStart();
-			if (/^switch\s+/i.test(trimmed)) {
-				const partial = trimmed.replace(/^switch\s+/i, "").toLowerCase();
+			const modelSub = /^(switch|settings|reset)\s+/i.exec(trimmed);
+			if (modelSub) {
+				const verb = modelSub[1].toLowerCase();
+				const partial = trimmed.slice(modelSub[0].length).toLowerCase();
 				const items = state.models
 					.filter((model) => model.id.toLowerCase().startsWith(partial) || model.name.toLowerCase().startsWith(partial))
-					.map((model) => ({ value: `switch ${model.id}`, label: model.id, description: model.name }));
+					.map((model) => ({ value: `${verb} ${model.id}`, label: model.id, description: model.name }));
 				return items.length > 0 ? items : null;
 			}
 			const items = SUBCOMMANDS.filter((item) => item.value.startsWith(trimmed.toLowerCase()));
@@ -1008,7 +1519,13 @@ export default async function (pi: ExtensionAPI) {
 				case "status": {
 					try {
 						const status = await gatewayRequest<GatewayStatus>(state.gateway, "GET", "/api/v1/status");
-						if (status.status === "ready" && status.active_model) state.knownActive = status.active_model;
+						if (status.status === "ready" && status.active_model) {
+							state.knownActive = status.active_model;
+							state.activeLaunch = status.launch ?? undefined;
+						} else if (status.status === "idle") {
+							state.knownActive = undefined;
+							state.activeLaunch = undefined;
+						}
 						ctx.ui.notify(formatStatus(status, state.gateway, names), "info");
 					} catch (error) {
 						ctx.ui.notify(describeError(error, state.gateway), "error");
@@ -1042,10 +1559,69 @@ export default async function (pi: ExtensionAPI) {
 					return;
 				}
 
+				case "settings": {
+					try {
+						const resolvedId = resolveModelArgument(argument);
+						const snapshot = await fetchSettings(state.gateway, resolvedId);
+						ctx.ui.notify(formatSettings(snapshot), "info");
+					} catch (error) {
+						ctx.ui.notify(describeError(error, state.gateway), "error");
+					}
+					return;
+				}
+
+				case "set": {
+					let parsed: { modelId?: string; restart: boolean; patch: Record<string, unknown> };
+					try {
+						parsed = parseSetArgs(argument);
+					} catch (error) {
+						ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
+						return;
+					}
+					if (Object.keys(parsed.patch).length === 0) {
+						ctx.ui.notify("Verwendung: /autotuner set <key=value ...> [--model <id>] [--restart]", "warning");
+						return;
+					}
+					try {
+						const resolvedId = parsed.modelId ? resolveModelArgument(parsed.modelId) : undefined;
+						const snapshot = await updateSettings(state.gateway, parsed.patch, {
+							modelId: resolvedId,
+							restart: parsed.restart,
+						});
+						if (snapshot.status?.status === "ready" && snapshot.status.active_model) {
+							state.knownActive = snapshot.status.active_model;
+							state.activeLaunch = snapshot.status.launch ?? undefined;
+						}
+						ctx.ui.notify(formatSettings(snapshot), "info");
+					} catch (error) {
+						ctx.ui.notify(describeError(error, state.gateway), "error");
+					}
+					return;
+				}
+
+				case "reset": {
+					const tokens = splitCommandTokens(argument);
+					const restart = tokens.includes("--restart");
+					const rawTarget = tokens.filter((token) => token !== "--restart").join(" ");
+					try {
+						const resolvedId = rawTarget ? resolveModelArgument(rawTarget) : undefined;
+						const snapshot = await resetSettings(state.gateway, { modelId: resolvedId, restart });
+						if (snapshot.status?.status === "ready" && snapshot.status.active_model) {
+							state.knownActive = snapshot.status.active_model;
+							state.activeLaunch = snapshot.status.launch ?? undefined;
+						}
+						ctx.ui.notify(formatSettings(snapshot), "info");
+					} catch (error) {
+						ctx.ui.notify(describeError(error, state.gateway), "error");
+					}
+					return;
+				}
+
 				case "stop": {
 					try {
 						await gatewayRequest<GatewayStatus>(state.gateway, "POST", "/api/v1/stop", { timeoutMs: SWITCH_TIMEOUT_MS });
 						state.knownActive = undefined;
+						state.activeLaunch = undefined;
 						setLoadedByPi(false);
 						ctx.ui.notify("AutoTuner: API-verwalteter llama-server gestoppt.", "info");
 					} catch (error) {
@@ -1057,14 +1633,13 @@ export default async function (pi: ExtensionAPI) {
 				case "switch":
 				case "load":
 				case "use": {
-					if (!argument) {
-						ctx.ui.notify("Verwendung: /autotuner switch <model-id>", "warning");
+					const { target: rawTarget, runtimeId, forceRestart } = parseSwitchArgs(argument);
+					if (!rawTarget) {
+						ctx.ui.notify("Verwendung: /autotuner switch <model-id> [--runtime <id>] [--restart]", "warning");
 						return;
 					}
-					const target =
-						state.models.find((model) => model.id === argument) ??
-						state.models.find((model) => model.id.toLowerCase() === argument.toLowerCase() || model.name.toLowerCase() === argument.toLowerCase());
-					await switchAndActivate(target?.id ?? argument);
+					const targetId = resolveModelArgument(rawTarget) ?? rawTarget;
+					await switchAndActivate(targetId, { runtimeId, forceRestart });
 					return;
 				}
 
@@ -1109,9 +1684,18 @@ export default async function (pi: ExtensionAPI) {
 			}
 			await switchAndActivate(selected.id);
 
-			async function switchAndActivate(modelId: string): Promise<void> {
+			function resolveModelArgument(raw: string): string | undefined {
+				const trimmed = raw.trim();
+				if (!trimmed) return undefined;
+				const match =
+					state.models.find((model) => model.id === trimmed) ??
+					state.models.find((model) => model.id.toLowerCase() === trimmed.toLowerCase() || model.name.toLowerCase() === trimmed.toLowerCase());
+				return match?.id ?? trimmed;
+			}
+
+			async function switchAndActivate(modelId: string, options: SwitchOptions = {}): Promise<void> {
 				try {
-					await switchModel(state, ctx, modelId);
+					await switchModel(state, ctx, modelId, options);
 				} catch {
 					return; // already reported by switchModel
 				}

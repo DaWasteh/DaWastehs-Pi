@@ -17,6 +17,30 @@ async function startFakeGateway(options = {}) {
 		loading: null,
 		switchDelayMs: options.switchDelayMs ?? 0,
 		failSwitchWith: options.failSwitchWith,
+		token: options.token ?? TOKEN,
+		launch: options.launch ?? null,
+		memory: options.memory ?? null,
+		settingsValues: options.settingsValues ?? {
+			ctx: 262144,
+			cache_k: "q8_0",
+			cache_v: "q8_0",
+			ngl: 999,
+			n_cpu_moe: 0,
+			expert_used_count: 8,
+			indexer_top_k: 0,
+			yarn_attn_factor: -1.0,
+			reasoning: "auto",
+			think_budget: -1,
+			think_budget_message: "",
+			reasoning_preserve: true,
+			load_mode: "mmap",
+		},
+		settingsMode: "auto",
+		settingsSlot: "auto",
+		runtimes: options.runtimes ?? [
+			{ id: "b10786-vulkan-llama-cpp", label: "b10786_vulkan_llama.cpp", backend: "vulkan", build: "b10786", available: true, unavailable_reason: "" },
+			{ id: "b10786-hip-llama-cpp", label: "b10786_hip_llama.cpp", backend: "hip", build: "b10786", available: true, unavailable_reason: "" },
+		],
 		models: options.models ?? [
 			{ id: "qwen3.8-27b", name: "Qwen3.8 27B", context_window: 32768, max_tokens: 8192, reasoning: true, input: ["text"], path: "I:\\models\\q.gguf", runnable: true, unavailable_reason: "" },
 			{ id: "gemma-4-31b", name: "Gemma 4 31B", context_window: 131072, max_tokens: 16384, reasoning: false, input: ["text", "image"], path: "I:\\models\\g.gguf", runnable: true, unavailable_reason: "" },
@@ -30,7 +54,28 @@ async function startFakeGateway(options = {}) {
 		active_since: state.active ? state.activeSince : null,
 		inflight_requests: 0,
 		endpoint: `http://127.0.0.1:${server.address().port}`,
+		...(state.active && state.launch ? { launch: state.launch } : {}),
+		...(state.active && state.memory ? { memory: state.memory } : {}),
 	});
+	const settingsSnapshot = (modelId, restarted) => {
+		const target = state.models.find((m) => m.id === modelId) ?? state.models.find((m) => m.id === state.active) ?? state.models[0];
+		return {
+			model_id: target.id,
+			model_name: target.name,
+			mode: state.settingsMode,
+			profile_slot: state.settingsSlot,
+			performance_target: "throughput",
+			runtime_id: "b10786-hip-llama-cpp",
+			values: { ...state.settingsValues },
+			memory: state.memory ?? {
+				unified_memory: false,
+				vram: { total_used_gb: 24.5, free_capacity_gb: 47.5, overflow: false },
+				ram: { total_used_gb: 2.0, free_capacity_gb: 32.0, overflow: false },
+				disk_backed_moe_gb: 0,
+			},
+			...(restarted !== undefined ? { restarted, ...(restarted ? { status: status() } : {}) } : {}),
+		};
+	};
 	const send = (res, code, body) => {
 		const text = JSON.stringify(body);
 		res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Content-Length": Buffer.byteLength(text), Connection: "close" });
@@ -43,8 +88,8 @@ async function startFakeGateway(options = {}) {
 		req.on("end", () => {
 			const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
 			calls.push({ method: req.method, path: req.url, auth: req.headers.authorization, body });
-			if (req.url === "/health") return send(res, 200, { status: "ok", service: "autotuner-control-api", version: "5.3.9" });
-			if (req.headers.authorization !== `Bearer ${TOKEN}`) return error(res, 401, "A valid AutoTuner bearer token is required.", "unauthorised");
+			if (req.url === "/health") return send(res, 200, { status: "ok", service: "autotuner-control-api", version: options.version ?? "5.3.9" });
+			if (req.headers.authorization !== `Bearer ${state.token}`) return error(res, 401, "A valid AutoTuner bearer token is required.", "unauthorised");
 			if (req.url === "/v1/models") {
 				return send(res, 200, { object: "list", data: state.models.filter((m) => m.runnable).map(({ path, runnable, unavailable_reason, ...rest }) => rest) });
 			}
@@ -52,20 +97,43 @@ async function startFakeGateway(options = {}) {
 			if (req.url === "/api/v1/status") return send(res, 200, status());
 			if (req.url === "/api/v1/runtimes") {
 				return send(res, 200, {
-					runtimes: [
-						{ id: "b10786-vulkan-llama-cpp", label: "b10786_vulkan_llama.cpp", backend: "vulkan", build: "b10786" },
-						{ id: "b10786-hip-llama-cpp", label: "b10786_hip_llama.cpp", backend: "hip", build: "b10786" },
-					],
+					runtimes: state.runtimes,
 					default_runtime_id: "b10786-vulkan-llama-cpp",
 					active_runtime: state.active ? "b10786-hip-llama-cpp" : null,
 				});
+			}
+			if (req.url === "/api/v1/settings" || /^\/api\/v1\/models\/[^/]+\/settings$/.test(req.url)) {
+				const match = /^\/api\/v1\/models\/([^/]+)\/settings$/.exec(req.url);
+				const mid = match ? decodeURIComponent(match[1]) : body.model_id;
+				if (req.method === "GET") return send(res, 200, settingsSnapshot(mid));
+				if (req.method === "PATCH" || req.method === "POST" || req.method === "PUT") {
+					if (body.indexer_top_k === 999999) {
+						return error(res, 409, "indexer_top_k override is not supported.", "unsupported_setting");
+					}
+					const { restart, timeout_s: _timeout, model_id: _m, ...patch } = body;
+					Object.assign(state.settingsValues, patch);
+					state.settingsMode = "manual";
+					state.settingsSlot = "custom_1";
+					if (restart && state.active) {
+						state.activeSince = Date.now() / 1000;
+						return send(res, 200, settingsSnapshot(mid, true));
+					}
+					return send(res, 200, settingsSnapshot(mid, restart ? false : undefined));
+				}
+			}
+			if ((req.url === "/api/v1/settings/reset" || /^\/api\/v1\/models\/[^/]+\/settings\/reset$/.test(req.url)) && req.method === "POST") {
+				const match = /^\/api\/v1\/models\/([^/]+)\/settings\/reset$/.exec(req.url);
+				const mid = match ? decodeURIComponent(match[1]) : body.model_id;
+				state.settingsMode = "auto";
+				state.settingsSlot = "auto";
+				return send(res, 200, settingsSnapshot(mid, body.restart ? Boolean(state.active) : undefined));
 			}
 			if (req.url === "/api/v1/switch" && req.method === "POST") {
 				const model = state.models.find((m) => m.id === body.model_id);
 				if (!model) return error(res, 404, `Unknown AutoTuner model ID: ${body.model_id}`, "model_not_found");
 				if (!model.runnable) return error(res, 409, model.unavailable_reason, "model_not_runnable");
 				if (state.failSwitchWith) return error(res, 409, "busy", state.failSwitchWith);
-				if (state.active === model.id) return send(res, 200, status());
+				if (state.active === model.id && !body.force_restart && !body.runtime_id && !body.settings) return send(res, 200, status());
 				state.loading = model.id;
 				setTimeout(() => {
 					state.active = model.id;
@@ -615,5 +683,199 @@ test("quitting Pi unloads only a model this process loaded, never on session swi
 	} finally {
 		globalThis.__piAutotunerLoadedByPi = false;
 		await gateway.close().catch(() => undefined);
+	}
+});
+
+test("AutoTuner v5.7.x settings read/patch/reset, MoE/QSA catalogue, unavailable runtimes, and switch flags", async () => {
+	const gateway = await startFakeGateway({
+		version: "5.7.5",
+		active: "qwen4-35b-a3b",
+		models: [
+			{
+				id: "qwen4-35b-a3b",
+				name: "Qwen4-35B-A3B",
+				context_window: 1048576,
+				max_tokens: 16384,
+				reasoning: true,
+				input: ["text", "image"],
+				path: "I:\\models\\qwen4.gguf",
+				runnable: true,
+				unavailable_reason: "",
+				quant: "UD-Q6_K_XL",
+				is_moe: true,
+				expert_count: 128,
+				expert_used_count_default: 8,
+				expert_used_count_overridable: true,
+				indexer_top_k_default: 4096,
+				indexer_kpool: 64,
+			},
+		],
+		runtimes: [
+			{ id: "b13044-hip-llama-cpp", label: "b13044_hip_llama.cpp", backend: "hip", build: "b13044", available: true, unavailable_reason: "" },
+			{ id: "broken-build", label: "broken_build", backend: "vulkan", build: null, available: false, unavailable_reason: "No runnable llama-server found in this build." },
+		],
+		launch: {
+			ctx_size: 429303,
+			kv_type_k: "q4_0",
+			kv_type_v: "q4_0",
+			performance_target: "safe",
+			expert_used_count: 12,
+			indexer_top_k: 4096,
+			yarn_attn_factor: 1.15,
+			thinking: true,
+			reasoning_effort: "high",
+			reasoning_budget: -1,
+		},
+		memory: {
+			unified_memory: false,
+			vram: { total_used_gb: 36.2, free_capacity_gb: 47.5, overflow: false },
+			ram: { total_used_gb: 5.2, free_capacity_gb: 22.0, overflow: false },
+			disk_backed_moe_gb: 0,
+		},
+	});
+	try {
+		const { api, commands, setModelCalls } = fakePi();
+		const module = await import("../extensions/autotuner.ts");
+		await withEnv({ ...cleanEnv, AUTOTUNER_API_URL: gateway.root, AUTOTUNER_API_KEY: TOKEN }, () => module.default(api));
+		const command = commands.get("autotuner");
+		const { ctx, notifications, registry } = fakeContext();
+		registry.set("autotuner/qwen4-35b-a3b", { provider: "autotuner", id: "qwen4-35b-a3b", name: "Qwen4-35B-A3B" });
+
+		// Catalogue shows MoE and QSA metadata cleanly.
+		await command.handler("models", ctx);
+		assert.match(notifications.at(-1).message, /MoE 8\/128/);
+		assert.match(notifications.at(-1).message, /QSA 4096/);
+
+		// Runtimes marks unavailable builds with ✗ and prints the reason.
+		await command.handler("runtimes", ctx);
+		assert.match(notifications.at(-1).message, /✗ broken_build \(vulkan\) — broken-build \(No runnable llama-server found in this build\.\)/);
+
+		// Status includes tuning & memory breakdown from AutoTuner v5.7.3+.
+		await command.handler("status", ctx);
+		assert.match(notifications.at(-1).message, /Tuning ctx 419k · KV q4_0 · Target safe · Experts 12 · QSA 4096 · YaRN 1\.15 · Reasoning high/);
+		assert.match(notifications.at(-1).message, /Speicher VRAM 36\.2\/47\.5 GB · RAM 5\.2\/22\.0 GB/);
+
+		// Settings read, PATCH update (with coercion & quoted string), unsupported_setting error, and reset.
+		await command.handler("settings qwen4-35b-a3b", ctx);
+		assert.match(notifications.at(-1).message, /Mode auto · Slot auto · Target throughput/);
+		assert.match(notifications.at(-1).message, /Speicher VRAM 36\.2\/47\.5 GB/);
+
+		await command.handler('set expert_used_count=12 yarn_attn_factor=1.15 think_budget=4096 think_budget_message="Wrap up now." --model qwen4-35b-a3b --restart', ctx);
+		const patchCall = gateway.calls.findLast((c) => c.method === "PATCH");
+		assert.equal(patchCall.path, "/api/v1/models/qwen4-35b-a3b/settings");
+		assert.deepEqual(patchCall.body, {
+			expert_used_count: 12,
+			yarn_attn_factor: 1.15,
+			think_budget: 4096,
+			think_budget_message: "Wrap up now.",
+			restart: true,
+			timeout_s: 900,
+		});
+		assert.match(notifications.at(-1).message, /Mode manual · Slot custom_1/);
+		assert.match(notifications.at(-1).message, /neu gestartet/);
+
+		await command.handler("set indexer_top_k=999999", ctx);
+		assert.equal(notifications.at(-1).level, "error");
+		assert.match(notifications.at(-1).message, /nicht unterstützt/);
+
+		await command.handler("reset qwen4-35b-a3b --restart", ctx);
+		const resetCall = gateway.calls.findLast((c) => c.path.endsWith("/settings/reset"));
+		assert.equal(resetCall.path, "/api/v1/models/qwen4-35b-a3b/settings/reset");
+		assert.equal(resetCall.body.restart, true);
+		assert.match(notifications.at(-1).message, /Mode auto · Slot auto/);
+
+		// Switch supports optional --runtime and --restart without changing default switches.
+		await command.handler("switch qwen4-35b-a3b --runtime b13044-hip-llama-cpp --restart", ctx);
+		const switchCall = gateway.calls.findLast((c) => c.path === "/api/v1/switch");
+		assert.deepEqual(switchCall.body, {
+			model_id: "qwen4-35b-a3b",
+			timeout_s: 900,
+			runtime_id: "b13044-hip-llama-cpp",
+			force_restart: true,
+		});
+		assert.equal(setModelCalls.length, 1);
+
+		// Completions include settings and reset model IDs.
+		assert.deepEqual(command.getArgumentCompletions("settings qw").map((i) => i.value), ["settings qwen4-35b-a3b"]);
+		assert.deepEqual(command.getArgumentCompletions("reset qw").map((i) => i.value), ["reset qwen4-35b-a3b"]);
+	} finally {
+		await gateway.close();
+	}
+});
+
+test("thinking policy respects VRAM-fitted ctx_size and AutoTuner thinking controls, and post-stop switch failures clear active cache", async () => {
+	const module = await import("../extensions/autotuner.ts");
+	const basePayload = {
+		model: "qwen4-35b-a3b",
+		messages: [{ role: "system", content: "You are Pi." }, { role: "user", content: "hi" }],
+		max_tokens: 1_000_000,
+		thinking_budget_tokens: 10240,
+	};
+
+	// VRAM-fitted ctx_size (e.g. 429303 on a 1M native model) clamps the safety net inside the real llama-server context.
+	const clamped = module.applyThinkingPolicy(basePayload, "soft", "medium", { ctx_size: 429303, thinking: true, reasoning_effort: "auto", reasoning_budget: -1 });
+	assert.equal(clamped.thinking_budget_tokens, 429303 - module.ANSWER_RESERVE_TOKENS);
+
+	// AutoTuner explicit thinking-off (thinking: false or reasoning_effort: "off" or reasoning_budget: 0) strips budget and injects no contradictory guidance.
+	for (const offLaunch of [{ thinking: false }, { reasoning_effort: "off" }, { reasoning_budget: 0 }]) {
+		const res = module.applyThinkingPolicy(basePayload, "soft", "medium", offLaunch);
+		assert.equal("thinking_budget_tokens" in res, false);
+		assert.equal(res.messages[0].content, "You are Pi.");
+	}
+
+	// AutoTuner explicit server-side reasoning_budget tighter than the safety net is not overridden.
+	const capped = module.applyThinkingPolicy(basePayload, "soft", "medium", { ctx_size: 262144, reasoning_budget: 4096 });
+	assert.equal("thinking_budget_tokens" in capped, false);
+	assert.match(capped.messages[0].content, /about 10240 reasoning tokens/);
+
+	// Pre-stop rejection (v5.4.9+) keeps knownActive; post-stop failure clears it so the next request switches cleanly.
+	const gateway = await startFakeGateway({ active: "qwen3.8-27b" });
+	try {
+		const { api, handlers } = fakePi();
+		await withEnv({ ...cleanEnv, AUTOTUNER_API_URL: gateway.root, AUTOTUNER_API_KEY: TOKEN }, () => module.default(api));
+		const { ctx } = fakeContext({ model: { provider: "autotuner", id: "qwen3.8-27b" } });
+		const hook = handlers.get("before_provider_request");
+		await hook({ type: "before_provider_request", payload: { model: "qwen3.8-27b" } }, ctx);
+		assert.equal(gateway.calls.filter((c) => c.path === "/api/v1/switch").length, 1);
+
+		// Post-stop failure (launch_failed) clears knownActive.
+		gateway.state.failSwitchWith = "launch_failed";
+		ctx.model = { provider: "autotuner", id: "gemma-4-31b" };
+		await hook({ type: "before_provider_request", payload: { model: "gemma-4-31b" } }, ctx);
+		gateway.state.failSwitchWith = undefined;
+
+		// Switching back to qwen3.8-27b now performs a real switch instead of assuming it was still active.
+		ctx.model = { provider: "autotuner", id: "qwen3.8-27b" };
+		await hook({ type: "before_provider_request", payload: { model: "qwen3.8-27b" } }, ctx);
+		assert.equal(gateway.calls.filter((c) => c.path === "/api/v1/switch").length, 3);
+	} finally {
+		await gateway.close();
+	}
+});
+
+test("refreshModels recovers seamlessly when AutoTuner regenerates its bearer token in control_api.json", async () => {
+	const NEW_TOKEN = "regenerated-token-0123456789abcdef";
+	const gateway = await startFakeGateway();
+	const dir = await mkdtemp(join(tmpdir(), "autotuner-ext-regen-"));
+	try {
+		await writeFile(join(dir, "control_api.json"), JSON.stringify({ schema: 1, enabled: true, base_url: gateway.root, port: Number(new URL(gateway.root).port), token: TOKEN }), "utf8");
+		const { api, providers } = fakePi();
+		const module = await import("../extensions/autotuner.ts");
+		await withEnv({ ...cleanEnv, AUTOTUNER_DATA_DIR: dir }, async () => {
+			await module.default(api);
+			assert.equal(providers.at(-1).config.apiKey, TOKEN);
+
+			// User regenerates token in AutoTuner Settings; sidecar is rewritten immediately.
+			gateway.state.token = NEW_TOKEN;
+			await writeFile(join(dir, "control_api.json"), JSON.stringify({ schema: 1, enabled: true, base_url: gateway.root, port: Number(new URL(gateway.root).port), token: NEW_TOKEN }), "utf8");
+
+			const refreshed = await providers.at(-1).config.refreshModels({ allowNetwork: true, signal: new AbortController().signal, async publish() { return true; } });
+			assert.equal(refreshed.length, 2);
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			assert.equal(providers.at(-1).config.apiKey, NEW_TOKEN);
+		});
+	} finally {
+		await gateway.close();
+		await rm(dir, { recursive: true, force: true });
 	}
 });

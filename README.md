@@ -163,15 +163,21 @@ per-model launch setting; the extension only asks for a model ID.
   a `/model provider/id` argument never hangs silently for minutes. Restored
   sessions are not pre-warmed on their own; the first request loads the model.
 - **`/autotuner`.** Without arguments it opens an interactive switcher built
-  from `GET /api/v1/models`, marking the active model (●), runnable ones (○), and
-  non-runnable entries (✗) with AutoTuner's reason. `status`, `models`,
-  `switch <id>`, `stop`, `runtimes`, `refresh`, `health`, and `help` are the
-  subcommands; a successful switch also activates the model in Pi. `runtimes`
-  lists the llama-server builds AutoTuner knows (● active, ◆ toolbar default);
-  the toolbar selection itself is left to the user, so switches never pass a
-  `runtime_id`. Each switch states AutoTuner's documented 900-second health
-  wait explicitly (`timeout_s`) and the client waits slightly longer, so a slow
-  load is reported by the gateway's `switch_timeout` rather than a socket error.
+  from `GET /api/v1/models`, marking the active model (●), runnable ones (○),
+  non-runnable entries (✗) with AutoTuner's reason, and MoE/QSA capability
+  badges when advertised (AutoTuner ≥ 5.7.3). `status`, `models`,
+  `switch <id> [--runtime <id>] [--restart]`, `settings [id]`,
+  `set <key=value ...> [--model <id>] [--restart]`, `reset [id] [--restart]`,
+  `stop`, `runtimes`, `refresh`, `health`, and `help` are the subcommands; a
+  successful switch also activates the model in Pi. `runtimes` lists the
+  llama-server builds AutoTuner knows (● active, ◆ toolbar default, ✗
+  unavailable with reason); normal `/model` and bare `/autotuner switch <id>`
+  never pass a `runtime_id` so the toolbar selection stays under user control.
+  `status` also prints AutoTuner's active tuning snapshot and VRAM/RAM memory
+  breakdown when available. Each switch states AutoTuner's documented 900-second
+  health wait explicitly (`timeout_s`) and the client waits slightly longer, so
+  a slow load is reported by the gateway's `switch_timeout` rather than a socket
+  error.
 - **Credentials.** Environment (`AUTOTUNER_API_URL` + `AUTOTUNER_API_KEY`, or
   `AUTOTUNER_CONTROL_API_PORT`/`AUTOTUNER_CONTROL_API_KEY`) wins, then the
   `control_api.json` sidecar AutoTuner ≥ 5.3.9 writes next to its settings,
@@ -559,6 +565,42 @@ The runtime dependency audit still reports **two pre-existing findings**:
 `hono` 4.13.1 (moderate) and `smol-toml` 1.7.0 (high). The v3.0 lockfile produces
 the same findings; this scoped repair does not remediate them. The editor-only
 production audit reports zero findings.
+
+#### v3.7: Align AutoTuner gateway client with AutoTuner v5.7.x Control API
+
+Align `agent/extensions/autotuner.ts` with all Control API additions and
+semantics introduced in AutoTuner **v5.4.9–v5.7.5**:
+
+- **Settings read/write/reset & explicit switch flags (`/autotuner`)**:
+  - Extend `gatewayRequest` to `GET`/`POST`/`PATCH`/`PUT` and add
+    `/autotuner settings [model-id]`, `/autotuner set <key=value ...> [--model <id>] [--restart]`,
+    and `/autotuner reset [model-id] [--restart]` backed by
+    `/api/v1/models/<id>/settings` (and `/api/v1/settings` shorthands).
+  - Support optional `--runtime <id>` and `--restart` (`force_restart`) on
+    `/autotuner switch` while keeping default `/model` and bare `/autotuner switch`
+    switches free of `runtime_id`.
+- **Richer v5.7.3+ status, catalogue, runtime, and error diagnostics**:
+  - Surface MoE (`MoE used/total`) and sparse-attention (`QSA top-k`) badges in
+    `/autotuner models`, mark unavailable builds with `✗` + reason in
+    `/autotuner runtimes`, and render active tuning + VRAM/RAM memory breakdowns
+    in `/autotuner status`.
+  - Add clear German diagnostics for v5.4.9–v5.7.5 error codes
+    (`unsupported_setting`, `hardware_pending`, `shutting_down`,
+    `runtime_unavailable`, `config_failed`, `settings_unavailable`,
+    `launch_failed`, `backend_exited`, `stop_timeout`).
+- **Thinking policy, switch failure state, and token-regeneration resilience**:
+  - Respect AutoTuner's active launch snapshot in `applyThinkingPolicy`: clamp
+    the safety net to VRAM-fitted `launch.ctx_size` (e.g. 419k on 1M-native
+    Qwen4), honor explicit server-side thinking-off (`thinking: false`,
+    `reasoning_effort: "off"`, `reasoning_budget: 0`) without injecting
+    contradictory guidance, and never raise an explicit server `reasoning_budget`.
+  - Distinguish v5.4.9+ pre-stop rejections (previous model stays active) from
+    post-stop failures (clear cached active model so the next request switches
+    cleanly), and automatically recover in `refreshModels` when AutoTuner
+    regenerates its bearer token in `control_api.json`.
+- **Validation**: **104 unit tests**, `tsc --noEmit`, `skill:lint` (0 errors),
+  `npm run test:installed` (21 entry points, 50 tools, 0 errors), and live
+  read-only verification against AutoTuner v5.7.4 all pass.
 
 #### v3.6: Pi 1.6.0 compatibility, updater repairs, and local/cloud skill polish
 
