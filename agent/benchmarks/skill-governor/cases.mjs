@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -288,13 +287,4 @@ export const CASES = [
 
 export function getCase(id) {
   return CASES.find((entry) => entry.id === id);
-}
-
-export async function snapshotTree(root) {
-  const map = {};
-  for (const rel of await files(root)) {
-    const data = await readFile(join(root, rel));
-    map[rel] = createHash("sha256").update(data).digest("hex");
-  }
-  return map;
 }

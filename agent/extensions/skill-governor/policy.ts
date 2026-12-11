@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Skill } from "@earendil-works/pi-coding-agent";
-import type { GovernorConfig, RankedSkill, SkillRisk, StaticAudit, StaticFinding } from "./types.ts";
+import type { GovernorConfig, RankedSkill, StaticAudit, StaticFinding } from "./types.ts";
 
 const INVISIBLE_CHARS = /[\u200b\u200c\u200d\u2060\ufeff\u202a-\u202e]/u;
 const INJECTION_PATTERNS: Array<[string, RegExp]> = [
@@ -41,7 +41,7 @@ export const DEFAULT_GOVERNOR_CONFIG: GovernorConfig = {
   },
 };
 
-export function sha256(text: string): string {
+function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
@@ -57,7 +57,7 @@ export function parseFrontmatterField(text: string, field: string): string | und
   return (quote === "\"" || quote === "'") && value.endsWith(quote) ? value.slice(1, -1) : value;
 }
 
-export function stripFrontmatter(text: string): string {
+function stripFrontmatter(text: string): string {
   if (!text.startsWith("---")) return text.trim();
   const end = text.indexOf("\n---", 3);
   return end < 0 ? text.trim() : text.slice(end + 4).trim();
@@ -127,13 +127,6 @@ export function rankSkills(prompt: string, skills: Skill[], minScore: number, li
   })).filter((row) => row.score >= minScore)
     .sort((a, b) => b.score - a.score || a.skill.name.localeCompare(b.skill.name))
     .slice(0, limit);
-}
-
-export function inferRiskFromName(name: string): SkillRisk {
-  if (/(?:boot|efi|partition|credential|secret|pentest|security|clean|delete|retire)/i.test(name)) return "critical";
-  if (/(?:release|publish|deploy|install|update|upgrade|migration|build|package|toolchain)/i.test(name)) return "high";
-  if (/(?:repair|fix|configure|maintain|validate|audit|test)/i.test(name)) return "medium";
-  return "low";
 }
 
 export function auditSkillText(text: string, options: { scope?: "global" | "project"; maxChars?: number } = {}): StaticAudit {

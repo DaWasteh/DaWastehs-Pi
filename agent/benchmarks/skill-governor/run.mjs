@@ -84,9 +84,9 @@ function parseArgs(argv) {
   return result;
 }
 
-function runProcess(command, args, options = {}) {
+function runGit(args) {
   return new Promise((resolvePromise, reject) => {
-    const child = spawn(command, args, { ...options, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn("git", ["-C", REPO, ...args], { windowsHide: true, shell: false, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => { stdout += chunk.toString("utf8"); });
@@ -97,7 +97,7 @@ function runProcess(command, args, options = {}) {
 }
 
 async function gitLines(args) {
-  const result = await runProcess("git", ["-C", REPO, ...args]);
+  const result = await runGit(args);
   if (result.code !== 0) throw new Error(result.stderr || result.stdout || `git ${args.join(" ")} failed`);
   return result.stdout.split(/\r?\n/).filter(Boolean);
 }
@@ -107,7 +107,7 @@ async function materializeV23(root, projectNames) {
   for (const name of projectNames) prefixes.push(`agent/projects-memory/${name}/skills`);
   const tracked = await gitLines(["ls-tree", "-r", "--name-only", "v2.3", "--", ...prefixes]);
   for (const path of tracked.filter((value) => value.endsWith("/SKILL.md"))) {
-    const shown = await runProcess("git", ["-C", REPO, "show", `v2.3:${path}`]);
+    const shown = await runGit(["show", `v2.3:${path}`]);
     if (shown.code !== 0) throw new Error(`Could not materialize v2.3:${path}: ${shown.stderr}`);
     const target = join(root, path);
     await mkdir(dirname(target), { recursive: true });

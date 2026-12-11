@@ -76,7 +76,7 @@ function displayCommand(check: ValidationCheck): string | undefined {
   return [check.command, ...(check.args ?? [])].join(" ");
 }
 
-export function isJsonWithComments(path: string): boolean {
+function isJsonWithComments(path: string): boolean {
   const lower = path.toLowerCase();
   return JSONC_PATTERNS.some((pattern) => pattern.test(lower));
 }
@@ -241,7 +241,7 @@ function normalizePath(value: string): string {
  * first; diagnostics elsewhere are kept (an edit may break an importer) but
  * bounded and labelled so pre-existing noise cannot hijack the repair loop.
  */
-export function focusTypeScriptOutput(output: string, editedFiles: string[], cwd: string): string {
+function focusTypeScriptOutput(output: string, editedFiles: string[], cwd: string): string {
   const targets = editedFiles.flatMap((file) => [normalizePath(file), normalizePath(relative(cwd, file))]);
   const edited: string[] = [];
   const foreign: string[] = [];

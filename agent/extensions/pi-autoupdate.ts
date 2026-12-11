@@ -64,7 +64,7 @@ const PIX_PRETTY_PACKAGE_PATH = ["@xynogen", "pix-pretty"];
 /** What to update. Maps directly onto `pi update` flags. */
 type UpdateScope = "all" | "self" | "extensions";
 
-export interface PiUpdateAuthorization {
+interface PiUpdateAuthorization {
   scope: UpdateScope;
   force: boolean;
 }
@@ -466,21 +466,31 @@ export default async function (pi: ExtensionAPI) {
     };
   }
 
-  async function ensurePiIntercomBrokerCwdPatch(cwd: string): Promise<{ ok: boolean; text: string }> {
+  type PackagePatchResult = { found: boolean; ok: boolean; message?: string };
+
+  async function ensurePackagePatch(
+    roots: string[],
+    patchFn: (root: string) => Promise<PackagePatchResult>,
+    packageName: string,
+  ): Promise<{ ok: boolean; text: string }> {
     const messages: string[] = [];
     let ok = true;
     let foundPackage = false;
 
-    for (const root of piIntercomPackageRoots(cwd)) {
-      const patch = await patchPiIntercomBrokerCwd(root);
+    for (const root of roots) {
+      const patch = await patchFn(root);
       if (!patch.found) continue;
       foundPackage = true;
       if (!patch.ok) ok = false;
       if (patch.message) messages.push(patch.message);
     }
 
-    if (!foundPackage) messages.push(`ℹ️ ${PI_INTERCOM_PACKAGE_NAME} was not found in global/project npm packages.`);
+    if (!foundPackage) messages.push(`ℹ️ ${packageName} was not found in global/project npm packages.`);
     return { ok, text: messages.join("\n") };
+  }
+
+  async function ensurePiIntercomBrokerCwdPatch(cwd: string): Promise<{ ok: boolean; text: string }> {
+    return ensurePackagePatch(piIntercomPackageRoots(cwd), patchPiIntercomBrokerCwd, PI_INTERCOM_PACKAGE_NAME);
   }
 
   async function isPiIntercomInstalled(cwd: string): Promise<boolean> {
@@ -938,20 +948,7 @@ export default async function (pi: ExtensionAPI) {
   }
 
   async function ensurePixOptimizerRtkPatch(cwd: string): Promise<{ ok: boolean; text: string }> {
-    const messages: string[] = [];
-    let ok = true;
-    let foundPackage = false;
-
-    for (const root of pixOptimizerPackageRoots(cwd)) {
-      const patch = await patchPixOptimizerRtk(root);
-      if (!patch.found) continue;
-      foundPackage = true;
-      if (!patch.ok) ok = false;
-      if (patch.message) messages.push(patch.message);
-    }
-
-    if (!foundPackage) messages.push("ℹ️ @xynogen/pix-optimizer was not found in global/project npm packages.");
-    return { ok, text: messages.join("\n") };
+    return ensurePackagePatch(pixOptimizerPackageRoots(cwd), patchPixOptimizerRtk, "@xynogen/pix-optimizer");
   }
 
   function hermesMemoryPackageRoots(cwd: string): string[] {
@@ -981,20 +978,7 @@ export default async function (pi: ExtensionAPI) {
   }
 
   async function ensureHermesBackfillPatch(cwd: string): Promise<{ ok: boolean; text: string }> {
-    const messages: string[] = [];
-    let ok = true;
-    let foundPackage = false;
-
-    for (const root of hermesMemoryPackageRoots(cwd)) {
-      const patch = await patchHermesBackfillWarning(root);
-      if (!patch.found) continue;
-      foundPackage = true;
-      if (!patch.ok) ok = false;
-      if (patch.message) messages.push(patch.message);
-    }
-
-    if (!foundPackage) messages.push(`ℹ️ ${HERMES_MEMORY_PACKAGE_NAME} was not found in global/project npm packages.`);
-    return { ok, text: messages.join("\n") };
+    return ensurePackagePatch(hermesMemoryPackageRoots(cwd), patchHermesBackfillWarning, HERMES_MEMORY_PACKAGE_NAME);
   }
 
   function desiredHeimdallSandboxEnabled(): boolean {
@@ -1183,10 +1167,9 @@ export default async function (pi: ExtensionAPI) {
   }
 
   /** Strict npm-name allowlist before a settings-derived name reaches cmd.exe. */
+  const SAFE_NPM_PACKAGE_NAME_RE = /^(?:@[a-z0-9](?:[a-z0-9._~-]*[a-z0-9])?\/)?[a-z0-9](?:[a-z0-9._~-]*[a-z0-9])?$/;
   function isSafeNpmPackageName(name: string): boolean {
-    if (name.length === 0 || name.length > 214) return false;
-    const segment = "[a-z0-9](?:[a-z0-9._~-]*[a-z0-9])?";
-    return new RegExp(`^(?:@${segment}/)?${segment}$`).test(name);
+    return name.length > 0 && name.length <= 214 && SAFE_NPM_PACKAGE_NAME_RE.test(name);
   }
 
   /** Extract and validate the bare package name from an `npm:` spec. */

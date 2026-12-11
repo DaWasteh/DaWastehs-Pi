@@ -20,6 +20,8 @@ async function startFakeGateway(options = {}) {
 		token: options.token ?? TOKEN,
 		launch: options.launch ?? null,
 		memory: options.memory ?? null,
+		model: options.model ?? null,
+		loras: options.loras ?? [],
 		settingsValues: options.settingsValues ?? {
 			ctx: 262144,
 			cache_k: "q8_0",
@@ -56,6 +58,9 @@ async function startFakeGateway(options = {}) {
 		endpoint: `http://127.0.0.1:${server.address().port}`,
 		...(state.active && state.launch ? { launch: state.launch } : {}),
 		...(state.active && state.memory ? { memory: state.memory } : {}),
+		...(state.active && (state.model || state.loras.length > 0)
+			? { model: { ...(state.model ?? {}), lora_adapters: state.loras } }
+			: {}),
 	});
 	const settingsSnapshot = (modelId, restarted) => {
 		const target = state.models.find((m) => m.id === modelId) ?? state.models.find((m) => m.id === state.active) ?? state.models[0];
@@ -142,6 +147,36 @@ async function startFakeGateway(options = {}) {
 					send(res, 200, status());
 				}, state.switchDelayMs);
 				return;
+			}
+			if (req.url === "/api/v1/lora-adapters") {
+				if (!state.active) return error(res, 409, "No active model is running.", "no_active_model");
+				if (req.method === "GET") {
+					const activeCount = state.loras.filter((a) => a.active).length;
+					return send(res, 200, { model_id: state.active, adapters: state.loras, count: state.loras.length, active_count: activeCount });
+				}
+				if (req.method === "POST") {
+					if (state.loras.length === 0) return error(res, 409, "No LoRA adapters were preloaded.", "no_loras_loaded");
+					if (body.disable_all) {
+						state.loras = state.loras.map((a) => ({ ...a, scale: 0, active: false }));
+					} else if (Array.isArray(body.adapters)) {
+						const next = body.merge ? state.loras.map((a) => ({ ...a })) : state.loras.map((a) => ({ ...a, scale: 0, active: false }));
+						for (const item of body.adapters) {
+							const idx = next.findIndex(
+								(a) =>
+									(item.id !== undefined && a.id === item.id) ||
+									(typeof item.name === "string" &&
+										(a.name.toLowerCase().includes(item.name.toLowerCase()) ||
+											a.filename.toLowerCase().includes(item.name.toLowerCase()))),
+							);
+							if (idx < 0) return error(res, 404, `LoRA adapter ${item.name ?? item.id} is not loaded.`, "lora_not_found");
+							const sc = Number(item.scale ?? 1);
+							next[idx] = { ...next[idx], scale: sc, active: Math.abs(sc) > 1e-9 };
+						}
+						state.loras = next;
+					}
+					const activeCount = state.loras.filter((a) => a.active).length;
+					return send(res, 200, { model_id: state.active, adapters: state.loras, count: state.loras.length, active_count: activeCount });
+				}
 			}
 			if (req.url === "/api/v1/stop" && req.method === "POST") {
 				state.active = null;
@@ -1005,5 +1040,75 @@ test("remembers last AutoTuner model across restarts and /new, supports /autotun
 	} finally {
 		await gateway.close();
 		await rm(agentDir, { recursive: true, force: true });
+	}
+});
+
+test("live LoRA hot-swap via /autotuner lora updates scales, status bar, and keeps knownActive on LoRA errors", async () => {
+	const gateway = await startFakeGateway({
+		active: "qwen3.8-27b",
+		model: { engram_quant: "Q8_0", engram_source: "external" },
+		loras: [
+			{ id: 0, filename: "Qwen4-35B-A3B-Cyber-LoRA.gguf", name: "Qwen4-35B-A3B-Cyber-LoRA", path: "I:\\models\\Alibaba\\Qwen4\\loras\\Qwen4-35B-A3B-Cyber-LoRA.gguf", scale: 0, active: false },
+			{ id: 1, filename: "Qwen4-35B-A3B-AntiSlop-v2.gguf", name: "Qwen4-35B-A3B-AntiSlop-v2", path: "I:\\models\\Alibaba\\Qwen4\\loras\\Qwen4-35B-A3B-AntiSlop-v2.gguf", scale: 0, active: false },
+		],
+	});
+	try {
+		const { api, commands, handlers } = fakePi();
+		const module = await import("../extensions/autotuner.ts");
+		assert.deepEqual(module.parseLoraArgs("on Cyber-LoRA 0.75"), {
+			kind: "patch",
+			body: { adapters: [{ name: "Cyber-LoRA", scale: 0.75 }], merge: true },
+		});
+		assert.deepEqual(module.parseLoraArgs("clear"), { kind: "patch", body: { disable_all: true } });
+
+		await withEnv({ ...cleanEnv, AUTOTUNER_API_URL: gateway.root, AUTOTUNER_API_KEY: TOKEN }, async () => {
+			await module.default(api);
+			const command = commands.get("autotuner");
+			const { ctx, notifications, statuses } = fakeContext({ model: { provider: "autotuner", id: "qwen3.8-27b" } });
+
+			// 1. Status surfaces Engram quant + preloaded LoRAs
+			await command.handler("status", ctx);
+			assert.match(notifications.at(-1).message, /Engram Q8_0 \(external\)/);
+			assert.match(notifications.at(-1).message, /LoRA 2 vorgeladen/);
+
+			// 2. Enable Cyber-LoRA live @ 0.80 -> updates status bar & preserves zero switch calls
+			await command.handler("lora on Cyber-LoRA 0.8", ctx);
+			assert.equal(gateway.state.loras[0].scale, 0.8);
+			assert.equal(gateway.state.loras[1].scale, 0);
+			assert.match(statuses.at(-1)?.text ?? "", /LoRA: Qwen4-35B-A3B-Cyber-LoRA@0\.80/);
+
+			// 3. Merge second LoRA live without disabling first
+			await command.handler("lora scale AntiSlop 0.5", ctx);
+			assert.equal(gateway.state.loras[0].scale, 0.8);
+			assert.equal(gateway.state.loras[1].scale, 0.5);
+			assert.match(statuses.at(-1)?.text ?? "", /2 aktiv/);
+
+			// 4. Unknown LoRA returns error without clearing knownActive (no spurious /api/v1/switch on next request!)
+			await command.handler("lora on does-not-exist", ctx);
+			assert.equal(notifications.at(-1).level, "error");
+			assert.match(notifications.at(-1).message, /LoRA-Adapter nicht auf dem aktiven Server geladen/);
+			const switchesBefore = gateway.calls.filter((c) => c.path === "/api/v1/switch").length;
+			await handlers.get("before_provider_request")({ payload: { model: "qwen3.8-27b", messages: [] } }, ctx);
+			assert.equal(gateway.calls.filter((c) => c.path === "/api/v1/switch").length, switchesBefore);
+
+			// 5. Interactive picker toggles a LoRA off live
+			ctx.ui.select = async (_title, choices) => choices[0];
+			await command.handler("lora", ctx);
+			assert.equal(gateway.state.loras[0].scale, 0);
+			assert.equal(gateway.state.loras[1].scale, 0.5);
+
+			// 6. Clear disables all LoRAs and clears status bar
+			await command.handler("lora clear", ctx);
+			assert.equal(gateway.state.loras[0].active, false);
+			assert.equal(gateway.state.loras[1].active, false);
+			assert.equal(statuses.at(-1)?.text, undefined);
+
+			// 7. Tab completion suggests lora subcommands
+			const comps = command.getArgumentCompletions("lora o");
+			assert.ok(comps?.some((c) => c.value === "lora on"));
+			assert.ok(comps?.some((c) => c.value === "lora off"));
+		});
+	} finally {
+		await gateway.close();
 	}
 });

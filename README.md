@@ -584,6 +584,18 @@ The runtime dependency audit still reports **two pre-existing findings**:
 the same findings; this scoped repair does not remediate them. The editor-only
 production audit reports zero findings.
 
+#### v4.0: Live LoRA Hot-Swap via AutoTuner v5.7.9 & Fallow Codebase Cleanup
+
+Add first-class zero-reload **LoRA hot-swap** support to `agent/extensions/autotuner.ts` (aligned with **AutoTuner v5.7.9**'s `GET/POST /api/v1/lora-adapters` Control API) and resolve codebase health, duplication, dead-code, and static-analysis findings surfaced by **Fallow**:
+
+- **Live LoRA Hot-Swap & Engram visibility (`agent/extensions/autotuner.ts`)**:
+  - New `/autotuner lora` subcommand family (`lora` interactive picker, `lora list`, `lora on <id|name> [scale]`, `lora off <id|name>`, `lora scale <id|name> <val>`, `lora apply <id|name>=<scale> ...`, `lora clear`) proxying exclusively through AutoTuner's authenticated loopback gateway (`/api/v1/lora-adapters`) — zero direct `llama-server` coupling, zero base-model reloads.
+  - Surfaces live active LoRAs in Pi's status bar (`🎛 LoRA: ...`), `/autotuner status` (alongside `Engram` quantization/source from AutoTuner v5.7.9), `/autotuner settings`, and `/autotuner models` (`N LoRAs`), with full autocomplete for `lora` subcommands and German error diagnostics that preserve `knownActive` when a LoRA call fails.
+- **Fallow static-analysis & maintainability cleanup**:
+  - Refactored `agent/extensions/autotuner.ts` hotspots (`handler`, `formatSettings`, `applyThinkingPolicy`) into modular helpers, deduplicated schema-1 JSON parsing (`parseSchema1Record`) and active-status sync, and unexported internal-only symbols (cutting dead exports across `.pi` from `44.9%` → `5.3%` and improving Fallow health score from `71 B` → `79 B`).
+  - Deduplicated the three package-patch loops in `agent/extensions/pi-autoupdate.ts` (`ensurePackagePatch`), replaced the dynamic `RegExp` in `isSafeNpmPackageName` with a static literal, removed dead helpers (`inferRiskFromName`, `snapshotTree`), and hardened `agent/benchmarks/skill-governor/run.mjs` (`runGit` with literal `"git"` and `shell: false`, resolving Fallow's medium CWE-78 candidate).
+- **Validation**: All unit tests (`107` tests incl. live LoRA hot-swap suite), `tsc --noEmit`, `npm run test:installed`, and `skill:lint` pass.
+
 #### v3.9: Pi 1.9.1 alignment, security audit fixes, and local prompt/dialog polish
 
 Validate and align all local extensions, tests, editor/SDK declarations, theme
