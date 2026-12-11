@@ -584,6 +584,41 @@ The runtime dependency audit still reports **two pre-existing findings**:
 the same findings; this scoped repair does not remediate them. The editor-only
 production audit reports zero findings.
 
+#### v3.9: Pi 1.9.1 alignment, security audit fixes, and local prompt/dialog polish
+
+Validate and align all local extensions, tests, editor/SDK declarations, theme
+schema, and runtime packages with **Pi 1.9.1** and the current installed
+extension snapshot (`@casualjim/pi-heimdall` **0.3.35**, `@juicesharp/rpiv-*`
+**2.16.0**, `@xynogen/pix-optimizer` **1.4.0**, `pi-goal-x` **0.36.1**,
+`pi-intercom` **0.19.0**, `pi-subagents` **0.90.0**).
+
+- **Pi 1.9.1 SDK & security audit alignment**:
+  - Align `agent/package.json` and `agent/package-lock.json` devDependencies
+    (`@earendil-works/pi-ai`, `@earendil-works/pi-coding-agent`,
+    `@earendil-works/pi-tui`) from `1.6.0` to `1.9.1`, eliminating all 4
+    critical/high editor advisories (only 2 upstream low `minimatch` advisories
+    from `@earendil-works/pi-coding-agent@1.9.1` remain; `npm audit --omit=dev`
+    is clean).
+  - Apply non-breaking `npm --prefix agent/npm audit fix`, upgrading
+    `cross-spawn` (`7.0.6` → `7.1.2`, resolving the critical Windows command
+    injection advisory) and nested `css-what` (`8.0.0` → `8.1.0`). Only
+    upstream-pinned moderate advisories (`css-what` via `pi-web-access` →
+    `linkedom` and `minimatch` via `pi-prompt-template-model`) remain without
+    breaking downgrades.
+- **Pi 1.9.x extension enhancements**:
+  - Update `agent/extensions/skill-governor/index.ts` to append Pi 1.9.1's
+    `<model>` identity block to compact local system prompts when it fits
+    inside the 900-byte budget—without ever evicting routed skills or
+    duplicating `<model>` on explicit custom/appended prompts.
+  - Update `agent/extensions/alarm-sound.ts` (`selectionNeedsAttention`) to
+    honor Pi 1.6.1+'s `dialogOptions.blockedKind === "permission"` directly
+    while keeping normal menus (`"question"` / unspecified) quiet.
+- **Validation**: **106 unit tests**, `tsc --noEmit` (Pi `1.9.1`),
+  `skill:lint` (101 skills, 0 errors), isolated CLI loading of all 7 local
+  extensions, idempotent `postinstall.cjs`, `stargate-sg1.json` theme schema
+  validation, and `npm run test:installed` against both local and global Pi
+  `1.9.1` (21 entry points, 50 tools, 0 errors/warnings) all pass.
+
 #### v3.7: Align AutoTuner gateway client with AutoTuner v5.7.x Control API
 
 Align `agent/extensions/autotuner.ts` with all Control API additions and

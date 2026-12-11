@@ -197,3 +197,42 @@ test("resources discovery skips nonexistent skill paths, ignores home case-varia
     const headless = context(root, { provider: "ollama", id: "local" }, false); await mock.handlers.get("session_start")({}, headless); assert.ok(mock.active.includes("write"));
   } finally { restore(); await rm(root, { recursive: true, force: true }); }
 });
+
+test("compact local prompt includes Pi 1.9.1 <model> identity within the 900-byte budget without evicting routed skills", async () => {
+  const root = await setup(); const { mock, restore } = await loadGovernor(root, "model-section");
+  try {
+    const local = context(root, { provider: "autotuner", id: "qwen4-35b-a3b", name: "Qwen4 35B A3B" });
+    await mock.handlers.get("session_start")({}, local);
+    const noSkill = await mock.handlers.get("before_agent_start")({
+      prompt: "explain this function",
+      systemPrompt: "verbose native default",
+      systemPromptOptions: { skills: [], cwd: root, model: { provider: "autotuner", id: "qwen4-35b-a3b", name: "Qwen4 35B A3B" } },
+    }, local);
+    assert.ok(Buffer.byteLength(noSkill.systemPrompt, "utf8") <= 900);
+    assert.match(noSkill.systemPrompt, /<model>\nYou are powered by the model Qwen4 35B A3B \(id: qwen4-35b-a3b, provider: autotuner\)\.\n<\/model>/);
+
+    // Tight skill that fits in 900 B but leaves no room for <model>: skill wins, byte limit holds.
+    const tightPath = join(root, "skills", "parser-tight", "SKILL.md");
+    const baseWithoutModel = noSkill.systemPrompt.slice(0, noSkill.systemPrompt.indexOf("\n<model>"));
+    const emptyTight = `\n<routed-skill>\nname: parser-tight\ndescription: \npath: ${tightPath}\nRead this path when relevant.\n</routed-skill>`;
+    const padBytes = Math.max(20, 900 - Buffer.byteLength(baseWithoutModel + emptyTight, "utf8") - 20);
+    const tightSkill = createSkill("parser-tight", "Parser ".padEnd(padBytes, "x"), tightPath);
+    const withTightSkill = await mock.handlers.get("before_agent_start")({
+      prompt: "parser",
+      systemPrompt: "verbose native default",
+      systemPromptOptions: { skills: [tightSkill], cwd: root, model: { provider: "autotuner", id: "qwen4-35b-a3b", name: "Qwen4 35B A3B" } },
+    }, local);
+    assert.ok(Buffer.byteLength(withTightSkill.systemPrompt, "utf8") <= 900);
+    assert.match(withTightSkill.systemPrompt, /<routed-skill>/);
+    assert.doesNotMatch(withTightSkill.systemPrompt, /<model>/);
+
+    // Explicit prompt keeps Pi's own base without duplicating <model>.
+    const explicit = "custom base\n<model>\nYou are powered by the model custom (provider: autotuner).\n</model>";
+    const explicitResult = await mock.handlers.get("before_agent_start")({
+      prompt: "hello",
+      systemPrompt: explicit,
+      systemPromptOptions: { skills: [], cwd: root, customPrompt: explicit, model: { provider: "autotuner", id: "qwen4-35b-a3b", name: "Qwen4 35B A3B" } },
+    }, local);
+    assert.equal((explicitResult.systemPrompt.match(/<model>/g) ?? []).length, 1);
+  } finally { restore(); await rm(root, { recursive: true, force: true }); }
+});

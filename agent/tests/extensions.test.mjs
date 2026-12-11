@@ -212,10 +212,18 @@ test("Alarm wrapper rings for confirmations and permission selectors without wra
   installDialogAlarm(ui, (reason) => events.push(`open:${reason}`), (reason) => events.push(`close:${reason}`));
   assert.equal(await ui.confirm("Freigabe", "Fortfahren?"), true);
   assert.equal(await ui.select("Choose model", ["A", "B"]), "A");
+  assert.equal(await ui.select("Choose model", ["A", "B"], { blockedKind: "question" }), "A");
+  assert.equal(await ui.select("Run custom step", ["Proceed", "Skip"], { blockedKind: "permission" }), "Proceed");
   assert.equal(await ui.select("MCP permission", ["Allow once", "Deny"]), "Allow once");
-  assert.deepEqual(events, ["open:confirmation", "close:confirmation", "open:confirmation", "close:confirmation"]);
-  assert.deepEqual(calls, ["confirm:Freigabe", "select:Choose model", "select:MCP permission"]);
+  assert.deepEqual(events, [
+    "open:confirmation", "close:confirmation",
+    "open:confirmation", "close:confirmation",
+    "open:confirmation", "close:confirmation",
+  ]);
+  assert.deepEqual(calls, ["confirm:Freigabe", "select:Choose model", "select:Choose model", "select:Run custom step", "select:MCP permission"]);
   assert.equal(selectionNeedsAttention("Choose model", ["A", "B"]), false);
+  assert.equal(selectionNeedsAttention("Choose model", ["A", "B"], { blockedKind: "question" }), false);
+  assert.equal(selectionNeedsAttention("Run custom step", ["Proceed", "Skip"], { blockedKind: "permission" }), true);
   assert.equal(selectionNeedsAttention("RTK command zulassen?", ["Ja", "Nein"]), true);
   assert.equal(selectionNeedsAttention("Trust project folder?", ["Trust", "Trust (this session only)", "Do not trust"]), true);
 

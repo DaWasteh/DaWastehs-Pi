@@ -33,7 +33,12 @@ type DialogAlarmState = {
 
 const DIALOG_ALARM_STATE = Symbol.for("pi.alarm-sound.dialog-wrapper.v1");
 
-export function selectionNeedsAttention(title: string, options: string[]): boolean {
+export function selectionNeedsAttention(title: string, options: string[], dialogOptions?: unknown): boolean {
+  const blockedKind =
+    typeof dialogOptions === "object" && dialogOptions !== null
+      ? (dialogOptions as { blockedKind?: unknown }).blockedKind
+      : undefined;
+  if (blockedKind === "permission") return true;
   const normalizedOptions = options.map((option) => option.trim().toLowerCase());
   const hasAllow = normalizedOptions.some((option) => /^(?:yes|ja|allow|approve|authorize|trust|continue|run|zulassen|erlauben|vertrauen|fortfahren|ausführen)/.test(option));
   const hasDeny = normalizedOptions.some((option) => /^(?:no|nein|deny|decline|cancel|do\s+not\s+trust|abbrechen|ablehnen|nicht\s+vertrauen|block)/.test(option));
@@ -71,7 +76,7 @@ export function installDialogAlarm(
     }
   };
   state.wrappedSelect = async (title, options, dialogOptions) => {
-    if (!selectionNeedsAttention(title, options)) {
+    if (!selectionNeedsAttention(title, options, dialogOptions)) {
       return state.originalSelect(title, options, dialogOptions);
     }
     state.onOpen("confirmation");

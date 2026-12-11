@@ -103,6 +103,17 @@ function formatCompactLocalSkill(skill: Skill): string {
   return `\n<routed-skill>\nname: ${compactMetadata(skill.name)}\ndescription: ${compactMetadata(skill.description)}\npath: ${compactMetadata(resolve(skill.filePath))}\nRead this path when relevant.\n</routed-skill>`;
 }
 
+function formatCompactLocalModel(model: { id?: string; name?: string; provider?: string } | undefined): string {
+  const id = model?.id?.trim();
+  const provider = model?.provider?.trim();
+  if (!id || !provider) return "";
+  const name = model?.name?.trim() || id;
+  const details = name === id
+    ? `provider: ${compactMetadata(provider)}`
+    : `id: ${compactMetadata(id)}, provider: ${compactMetadata(provider)}`;
+  return `\n<model>\nYou are powered by the model ${compactMetadata(name)} (${details}).\n</model>`;
+}
+
 function skillMatches(query: string, catalog: Skill[], limit: number): CapabilityMatch[] {
   return rankSkills(query, catalog, 1, limit).map(({ skill, score }) => ({
     type: "skill",
@@ -326,6 +337,12 @@ export default function skillGovernor(pi: ExtensionAPI): void {
       const candidate = systemPrompt + formatCompactLocalSkill(selected.skill);
       if (Buffer.byteLength(candidate, "utf8") > byteLimit) break;
       systemPrompt = candidate;
+    }
+    if (!explicitPrompt) {
+      const modelBlock = formatCompactLocalModel(event.systemPromptOptions?.model ?? ctx.model);
+      if (modelBlock && Buffer.byteLength(systemPrompt + modelBlock, "utf8") <= byteLimit) {
+        systemPrompt += modelBlock;
+      }
     }
     return { systemPrompt };
   });
