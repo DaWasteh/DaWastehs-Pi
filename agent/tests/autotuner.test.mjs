@@ -14,7 +14,8 @@ async function startFakeGateway(options = {}) {
 	const state = {
 		active: options.active ?? null,
 		activeSince: options.active ? Date.now() / 1000 - 120 : null,
-		loading: null,
+		managedBy: options.managedBy ?? (options.active ? "api" : null),
+		loading: options.loading ?? null,
 		switchDelayMs: options.switchDelayMs ?? 0,
 		failSwitchWith: options.failSwitchWith,
 		token: options.token ?? TOKEN,
@@ -54,6 +55,7 @@ async function startFakeGateway(options = {}) {
 		active_model: state.active,
 		loading_model: state.loading,
 		active_since: state.active ? state.activeSince : null,
+		managed_by: state.loading || state.active ? state.managedBy : null,
 		inflight_requests: 0,
 		endpoint: `http://127.0.0.1:${server.address().port}`,
 		...(state.active && state.launch ? { launch: state.launch } : {}),
@@ -140,6 +142,7 @@ async function startFakeGateway(options = {}) {
 				if (state.failSwitchWith) return error(res, 409, "busy", state.failSwitchWith);
 				if (state.active === model.id && !body.force_restart && !body.runtime_id && !body.settings) return send(res, 200, status());
 				state.loading = model.id;
+				state.managedBy = "api";
 				setTimeout(() => {
 					state.active = model.id;
 					state.activeSince = Date.now() / 1000;
@@ -179,8 +182,17 @@ async function startFakeGateway(options = {}) {
 				}
 			}
 			if (req.url === "/api/v1/stop" && req.method === "POST") {
+				if (state.managedBy === "manual" && !body.force) {
+					return error(
+						res,
+						409,
+						"A manually started AutoTuner server is running; pass force=true to stop it via Control API.",
+						"manual_server_protected",
+					);
+				}
 				state.active = null;
 				state.activeSince = null;
+				state.managedBy = null;
 				return send(res, 200, status());
 			}
 			return error(res, 404, "Endpoint not found.", "not_found");
@@ -280,7 +292,7 @@ async function withEnv(values, run) {
 	}
 }
 
-const ENV_KEYS = ["AUTOTUNER_API_URL", "AUTOTUNER_API_KEY", "AUTOTUNER_CONTROL_API_KEY", "AUTOTUNER_CONTROL_API_PORT", "AUTOTUNER_CONTROL_API_ENABLED", "AUTOTUNER_DATA_DIR", "AUTOTUNER_RESTORE_LAST_MODEL", "PI_CODING_AGENT_DIR"];
+const ENV_KEYS = ["AUTOTUNER_API_URL", "AUTOTUNER_API_KEY", "AUTOTUNER_CONTROL_API_KEY", "AUTOTUNER_CONTROL_API_PORT", "AUTOTUNER_CONTROL_API_ENABLED", "AUTOTUNER_DATA_DIR", "AUTOTUNER_RESTORE_LAST_MODEL", "AUTOTUNER_AUTO_SELECT_ACTIVE", "PI_CODING_AGENT_DIR"];
 // Every test isolates both the AutoTuner data directory and Pi's agent dir so
 // the developer's real ~/.autotuner and ~/.pi/agent/autotuner-state.json never
 // influence (or get modified by) tests.
@@ -950,8 +962,10 @@ test("remembers last AutoTuner model across restarts and /new, supports /autotun
 			assert.equal(saved?.restoreOnStart, true);
 		});
 
-		// Session 2: Fresh Pi startup restores Qwen lazily (no eager /api/v1/switch call).
+		// Session 2: Fresh Pi startup restores Qwen lazily when AutoTuner is idle (no eager /api/v1/switch call).
 		await withEnv(env, async () => {
+			gateway.state.active = null;
+			gateway.state.managedBy = null;
 			const switchesBefore = gateway.calls.filter((c) => c.path === "/api/v1/switch").length;
 			const second = fakePi();
 			// Emulate real Pi: pi.setModel emits model_select synchronously/async.
@@ -1103,12 +1117,149 @@ test("live LoRA hot-swap via /autotuner lora updates scales, status bar, and kee
 			assert.equal(gateway.state.loras[1].active, false);
 			assert.equal(statuses.at(-1)?.text, undefined);
 
-			// 7. Tab completion suggests lora subcommands
+		// 7. Tab completion suggests lora subcommands
 			const comps = command.getArgumentCompletions("lora o");
 			assert.ok(comps?.some((c) => c.value === "lora on"));
 			assert.ok(comps?.some((c) => c.value === "lora off"));
 		});
 	} finally {
 		await gateway.close();
+	}
+});
+
+test("session_start auto-detects and adopts manually launched active/loading AutoTuner models without claiming ownership", async () => {
+	const gemma = { provider: "autotuner", id: "gemma-4-31b", name: "Gemma 4 31B" };
+	const qwen = { provider: "autotuner", id: "qwen3.8-27b", name: "Qwen3.8 27B" };
+	const loras = [
+		{ id: 0, filename: "gemma-craft.gguf", name: "gemma-craft", path: "I:\\models\\loras\\gemma-craft.gguf", scale: 0.7, active: true },
+	];
+	const gateway = await startFakeGateway({
+		active: "gemma-4-31b",
+		managedBy: "manual",
+		launch: { ctx_size: 131072, thinking: false, reasoning_effort: "off" },
+		loras,
+	});
+	const agentDir = await mkdtemp(join(tmpdir(), "autotuner-ext-manual-"));
+	globalThis.__piAutotunerLoadedByPi = false;
+	try {
+		const module = await import("../extensions/autotuner.ts");
+		const env = { ...cleanEnv, AUTOTUNER_API_URL: gateway.root, AUTOTUNER_API_KEY: TOKEN, PI_CODING_AGENT_DIR: agentDir };
+		await writeFile(
+			join(agentDir, "autotuner-state.json"),
+			JSON.stringify({ schema: 1, lastModelId: "qwen3.8-27b", restoreOnStart: false, updatedAt: Date.now() }),
+			"utf8",
+		);
+
+		await withEnv(env, async () => {
+			// 1. Fresh startup adopts running manual model even though restoreOnStart=false and lastModelId differs.
+			const piRun = fakePi();
+			let currentCtx;
+			piRun.api.setModel = async (model) => {
+				piRun.setModelCalls.push(model);
+				if (currentCtx) currentCtx.model = model;
+				await piRun.handlers.get("model_select")({ type: "model_select", model, previousModel: undefined, source: "set" }, currentCtx);
+				return true;
+			};
+			await module.default(piRun.api);
+			const stateCtx = fakeContext({
+				model: { provider: "openai-codex", id: "gpt-6-astra" },
+				sessionManager: { getEntries: () => [{ type: "model_change" }, { type: "thinking_level_change" }] },
+			});
+			currentCtx = stateCtx.ctx;
+			stateCtx.registry.set("autotuner/gemma-4-31b", gemma);
+			stateCtx.registry.set("autotuner/qwen3.8-27b", qwen);
+
+			const switchesBefore = gateway.calls.filter((c) => c.path === "/api/v1/switch").length;
+			await piRun.handlers.get("session_start")({ type: "session_start", reason: "startup" }, stateCtx.ctx);
+			assert.deepEqual(piRun.setModelCalls, [gemma]);
+			assert.equal(gateway.calls.filter((c) => c.path === "/api/v1/switch").length, switchesBefore);
+			assert.equal(globalThis.__piAutotunerLoadedByPi, false);
+			assert.ok(stateCtx.notifications.some((n) => n.level === "info" && /laufendes Modell erkannt.*Gemma 4 31B.*manuell gestartet/.test(n.message)));
+			assert.match(stateCtx.statuses.at(-1)?.text ?? "", /LoRA: gemma-craft@0\.70/);
+
+			// Persisted user choice (restoreOnStart=false, lastModelId=qwen) must not be clobbered by adoption.
+			const persisted = await module.readPersistedState();
+			assert.equal(persisted?.lastModelId, "qwen3.8-27b");
+			assert.equal(persisted?.restoreOnStart, false);
+
+			// First provider request uses populated knownActive & activeLaunch with zero /switch calls.
+			const modified = await piRun.handlers.get("before_provider_request")(
+				{ type: "before_provider_request", payload: { model: "gemma-4-31b", messages: [{ role: "user", content: "hi" }], max_tokens: 65536, thinking_budget_tokens: 4096 } },
+				stateCtx.ctx,
+			);
+			assert.equal(gateway.calls.filter((c) => c.path === "/api/v1/switch").length, switchesBefore);
+			assert.equal("thinking_budget_tokens" in modified, false);
+
+			// /autotuner stop warns and preserves manual server; /autotuner stop --force stops it.
+			const cmd = piRun.commands.get("autotuner");
+			await cmd.handler("stop", stateCtx.ctx);
+			assert.equal(gateway.state.active, "gemma-4-31b");
+			assert.equal(stateCtx.notifications.at(-1).level, "warning");
+			assert.match(stateCtx.notifications.at(-1).message, /geschützt.*stop --force/);
+
+			// Opt-out and session guards prevent auto-select.
+			piRun.setModelCalls.length = 0;
+			stateCtx.ctx.model = { provider: "openai-codex", id: "gpt-6-astra" };
+			await withEnv({ AUTOTUNER_AUTO_SELECT_ACTIVE: "0" }, () =>
+				piRun.handlers.get("session_start")({ type: "session_start", reason: "startup" }, stateCtx.ctx),
+			);
+			await piRun.handlers.get("session_start")({ type: "session_start", reason: "resume" }, stateCtx.ctx);
+			await piRun.handlers.get("session_start")({ type: "session_start", reason: "startup" }, { ...stateCtx.ctx, hasUI: false });
+			await piRun.handlers.get("session_start")({ type: "session_start", reason: "startup" }, { ...stateCtx.ctx, sessionManager: { getEntries: () => [{ type: "message" }] } });
+			assert.deepEqual(piRun.setModelCalls, []);
+
+			// Quitting Pi must not unload a manually started server.
+			await piRun.handlers.get("session_shutdown")({ type: "session_shutdown", reason: "quit" });
+			assert.equal(gateway.calls.filter((c) => c.path === "/api/v1/stop" && !c.body?.force).length, 1);
+			assert.equal(gateway.state.active, "gemma-4-31b");
+
+			// Explicit --force stops the manual server.
+			await cmd.handler("stop --force", stateCtx.ctx);
+			assert.equal(gateway.state.active, null);
+		});
+
+		// 2. Loading manual model is also adopted and does not set loadedByPi when it finishes loading.
+		gateway.state.active = null;
+		gateway.state.loading = "qwen3.8-27b";
+		gateway.state.managedBy = "manual";
+		const piLoading = fakePi();
+		await withEnv(env, async () => {
+			await piLoading.handlers; // ensure clean
+			await module.default(piLoading.api);
+			const { ctx, notifications, statuses, registry } = fakeContext({ model: { provider: "openai-codex", id: "gpt-6-astra" } });
+			registry.set("autotuner/qwen3.8-27b", qwen);
+			await piLoading.handlers.get("session_start")({ type: "session_start", reason: "new" }, ctx);
+			assert.deepEqual(piLoading.setModelCalls, [qwen]);
+			assert.match(notifications.at(-1).message, /lädt bereits Qwen3\.8 27B · manuell gestartet/);
+			assert.match(statuses.at(-1)?.text ?? "", /AutoTuner lädt Qwen3\.8 27B/);
+		});
+	} finally {
+		globalThis.__piAutotunerLoadedByPi = false;
+		await gateway.close();
+		await rm(agentDir, { recursive: true, force: true });
+	}
+});
+
+test("refreshModels recovers seamlessly when AutoTuner changes port in control_api.json (unreachable retry)", async () => {
+	const gw1 = await startFakeGateway();
+	const gw2 = await startFakeGateway();
+	const dir = await mkdtemp(join(tmpdir(), "autotuner-ext-port-"));
+	try {
+		await writeFile(join(dir, "control_api.json"), JSON.stringify({ schema: 1, enabled: true, base_url: gw1.root, port: Number(new URL(gw1.root).port), token: TOKEN }), "utf8");
+		const { api, providers } = fakePi();
+		const module = await import("../extensions/autotuner.ts");
+		await withEnv({ ...cleanEnv, AUTOTUNER_DATA_DIR: dir }, async () => {
+			await module.default(api);
+			await gw1.close();
+			await writeFile(join(dir, "control_api.json"), JSON.stringify({ schema: 1, enabled: true, base_url: gw2.root, port: Number(new URL(gw2.root).port), token: TOKEN }), "utf8");
+			const refreshed = await providers.at(-1).config.refreshModels({ allowNetwork: true, signal: new AbortController().signal, async publish() { return true; } });
+			assert.equal(refreshed.length, 2);
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			assert.equal(providers.at(-1).config.baseUrl, `${gw2.root}/v1`);
+		});
+	} finally {
+		await gw1.close().catch(() => undefined);
+		await gw2.close().catch(() => undefined);
+		await rm(dir, { recursive: true, force: true });
 	}
 });

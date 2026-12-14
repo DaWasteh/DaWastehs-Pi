@@ -28,10 +28,13 @@
  * Pi process loaded is unloaded again when Pi quits (not on /new, /resume,
  * /fork or /reload); AUTOTUNER_UNLOAD_ON_EXIT=0 keeps it running. The last
  * AutoTuner model started interactively is remembered in
- * `<PI_CODING_AGENT_DIR|~/.pi/agent>/autotuner-state.json` and restored on the
- * next fresh interactive startup or `/new` (lazy-loaded on first request) until
- * the user switches back to another provider; AUTOTUNER_RESTORE_LAST_MODEL=0
- * disables automatic startup restoration.
+ * `<PI_CODING_AGENT_DIR|~/.pi/agent>/autotuner-state.json`. Next fresh interactive
+ * startup or `/new` first adopts any already-running (or currently loading)
+ * AutoTuner model — including manually started GUI launches — when `ctx.hasUI`
+ * and no explicit CLI `--model` flag or existing session history is present
+ * (`AUTOTUNER_AUTO_SELECT_ACTIVE=0` disables this); otherwise the saved last
+ * model is restored (lazy-loaded on first request) until the user switches back
+ * to another provider (`AUTOTUNER_RESTORE_LAST_MODEL=0` disables this).
  *
  * Token policy: AutoTuner advertises a fixed `max_tokens` (16384) that
  * reasoning and the answer would share. This provider ignores it and lets Pi
@@ -43,7 +46,7 @@
  * AUTOTUNER_THINKING_BUDGET=hard keeps llama-server's cut, =off sends nothing.
  *
  * `/autotuner` offers an interactive switcher plus status, models, switch,
- * last, settings, set, reset, stop, runtimes, refresh, health and help
+ * lora, last, settings, set, reset, stop, runtimes, refresh, health and help
  * subcommands.
  */
 
@@ -76,6 +79,9 @@ const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_CATALOGUE_ENTRIES = 10_000;
 const DISCOVERY_TIMEOUT_MS = 4_000;
 const CONTROL_TIMEOUT_MS = 6_000;
+const SETTINGS_TIMEOUT_MS = 35_000;
+const LORA_TIMEOUT_MS = 15_000;
+const RUNTIMES_TIMEOUT_MS = 15_000;
 /**
  * AutoTuner waits `timeout_s` (default 900 s since 5.3.9) for llama-server's
  * /health. The client sends that value explicitly and stays slightly above it
@@ -100,7 +106,7 @@ const SUBCOMMANDS: AutocompleteItem[] = [
 	{ value: "settings", label: "settings", description: "settings [model-id]: AutoTuner-Tuning, Speicher & Limits anzeigen" },
 	{ value: "set", label: "set", description: "set <key=value ...> [--model <id>] [--restart]: AutoTuner-Setting setzen" },
 	{ value: "reset", label: "reset", description: "reset [model-id] [--restart]: Custom-Slot auf Auto zurücksetzen" },
-	{ value: "stop", label: "stop", description: "API-verwalteten llama-server stoppen" },
+	{ value: "stop", label: "stop", description: "stop [--force]: API-verwalteten (oder --force: manuellen) llama-server stoppen" },
 	{ value: "runtimes", label: "runtimes", description: "Verfügbare llama-server-Builds (Runtimes) auflisten" },
 	{ value: "refresh", label: "refresh", description: "Zugangsdaten neu lesen und Modellliste aktualisieren" },
 	{ value: "health", label: "health", description: "Erreichbarkeit des Gateways ohne Token prüfen" },
@@ -126,6 +132,7 @@ const POST_STOP_FAILURE_CODES = new Set([
 	"switch_timeout",
 	"backend_exited",
 	"backend_unavailable",
+	"model_stopped",
 ]);
 
 // ---------------------------------------------------------------------------
@@ -287,6 +294,11 @@ export function unloadOnExit(env: NodeJS.ProcessEnv = process.env): boolean {
 /** True unless AUTOTUNER_RESTORE_LAST_MODEL is set to 0/false/no/off. */
 function restoreLastModelEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
 	return envBool(env.AUTOTUNER_RESTORE_LAST_MODEL) !== false;
+}
+
+/** True unless AUTOTUNER_AUTO_SELECT_ACTIVE is set to 0/false/no/off. */
+function autoSelectActiveEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+	return envBool(env.AUTOTUNER_AUTO_SELECT_ACTIVE) !== false;
 }
 
 interface PersistedAutoTunerState {
@@ -645,8 +657,9 @@ interface GatewayStatus {
 	active_since: number | null;
 	inflight_requests: number;
 	endpoint: string;
-	/** Additive fields since AutoTuner 5.3.9 / 5.7.9. */
+	/** Additive fields since AutoTuner 5.3.9 / 5.7.9 / 5.8.0. */
 	ready?: boolean;
+	managed_by?: "api" | "manual" | null;
 	backend_url?: string | null;
 	alias?: string | null;
 	active_runtime?: string | null;
@@ -903,6 +916,13 @@ async function fetchCatalogue(
 	return { models, status };
 }
 
+async function fetchStatus(gateway: GatewayConfig, signal?: AbortSignal): Promise<GatewayStatus> {
+	return gatewayRequest<GatewayStatus>(gateway, "GET", "/api/v1/status", {
+		signal,
+		timeoutMs: DISCOVERY_TIMEOUT_MS,
+	});
+}
+
 async function fetchSettings(
 	gateway: GatewayConfig,
 	modelId?: string,
@@ -911,7 +931,7 @@ async function fetchSettings(
 	const path = modelId ? `/api/v1/models/${encodeURIComponent(modelId)}/settings` : "/api/v1/settings";
 	return gatewayRequest<GatewaySettingsSnapshot>(gateway, "GET", path, {
 		signal,
-		timeoutMs: CONTROL_TIMEOUT_MS,
+		timeoutMs: SETTINGS_TIMEOUT_MS,
 	});
 }
 
@@ -930,7 +950,7 @@ async function updateSettings(
 	return gatewayRequest<GatewaySettingsSnapshot>(gateway, "PATCH", path, {
 		body,
 		signal,
-		timeoutMs: restart ? SWITCH_TIMEOUT_MS : CONTROL_TIMEOUT_MS,
+		timeoutMs: restart ? SWITCH_TIMEOUT_MS : SETTINGS_TIMEOUT_MS,
 	});
 }
 
@@ -944,14 +964,14 @@ async function resetSettings(
 	return gatewayRequest<GatewaySettingsSnapshot>(gateway, "POST", path, {
 		body,
 		signal,
-		timeoutMs: restart ? SWITCH_TIMEOUT_MS : CONTROL_TIMEOUT_MS,
+		timeoutMs: restart ? SWITCH_TIMEOUT_MS : SETTINGS_TIMEOUT_MS,
 	});
 }
 
 async function fetchLoraAdapters(gateway: GatewayConfig, signal?: AbortSignal): Promise<GatewayLoraSnapshot> {
 	return gatewayRequest<GatewayLoraSnapshot>(gateway, "GET", "/api/v1/lora-adapters", {
 		signal,
-		timeoutMs: CONTROL_TIMEOUT_MS,
+		timeoutMs: LORA_TIMEOUT_MS,
 	});
 }
 
@@ -963,7 +983,7 @@ async function updateLoraAdapters(
 	return gatewayRequest<GatewayLoraSnapshot>(gateway, "POST", "/api/v1/lora-adapters", {
 		body,
 		signal,
-		timeoutMs: CONTROL_TIMEOUT_MS,
+		timeoutMs: LORA_TIMEOUT_MS,
 	});
 }
 
@@ -1006,6 +1026,12 @@ function describeError(error: unknown, gateway?: GatewayConfig): string {
 				return "Der aktive llama-server-Build unterstützt /lora-adapters nicht.";
 			case "lora_apply_failed":
 				return `Live-LoRA-Umschaltung fehlgeschlagen: ${error.message}`;
+			case "backend_unreachable":
+				return `Aktiver llama-server war nicht erreichbar: ${error.message}`;
+			case "manual_server_protected":
+				return "Manuell in der AutoTuner-GUI gestarteter Server ist geschützt (zum Stoppen: /autotuner stop --force).";
+			case "model_stopped":
+				return `Der Modellstart wurde in AutoTuner abgebrochen: ${error.message}`;
 			case "config_failed":
 				return `AutoTuner konnte keine Konfiguration für das Modell berechnen: ${error.message}`;
 			case "launch_failed":
@@ -1136,14 +1162,15 @@ function formatStatus(
 ): string {
 	const lines: string[] = [];
 	const label = (id: string | null) => (id ? names.get(id) ?? id : "–");
+	const originTag = status.managed_by === "manual" ? " · manuell" : "";
 	if (status.status === "loading") {
-		lines.push(`⏳ AutoTuner lädt ${label(status.loading_model)}`);
+		lines.push(`⏳ AutoTuner lädt ${label(status.loading_model)}${originTag}`);
 	} else if (status.status === "ready") {
 		const since =
 			typeof status.active_since === "number" && status.active_since > 0
 				? ` (seit ${formatDuration(Date.now() / 1000 - status.active_since)})`
 				: "";
-		lines.push(`● AutoTuner bereit: ${label(status.active_model)}${since}`);
+		lines.push(`● AutoTuner bereit: ${label(status.active_model)}${since}${originTag}`);
 	} else {
 		lines.push("○ AutoTuner: kein Modell aktiv");
 		if (lastModelId) lines.push(`Zuletzt ${label(lastModelId)}`);
@@ -1448,6 +1475,8 @@ interface GatewayState {
 	models: ProviderModelConfig[];
 	/** Last model AutoTuner confirmed as active through this extension. */
 	knownActive: string | undefined;
+	/** Whether the active/loading server is owned by the API or manual GUI launch. */
+	activeManagedBy: "api" | "manual" | undefined;
 	/** Last AutoTuner model persisted across restarts. */
 	lastModelId: string | undefined;
 	/** Whether fresh startups and /new should restore lastModelId. */
@@ -1506,9 +1535,12 @@ function registerGateway(pi: ExtensionAPI, state: GatewayState): void {
 			try {
 				models = await fetchModels(state.gateway, context.signal);
 			} catch (error) {
-				if (error instanceof AutoTunerApiError && error.code === "unauthorised") {
+				if (
+					error instanceof AutoTunerApiError &&
+					(error.code === "unauthorised" || (error.code === "unreachable" && state.gateway.source !== "env"))
+				) {
 					// AutoTuner immediately rewrites control_api.json when the token
-					// is regenerated; re-read once and retry seamlessly if it changed.
+					// or port changes; re-read once and retry seamlessly if it changed.
 					const refreshed = await resolveGateway().catch(() => undefined);
 					if (
 						refreshed &&
@@ -1556,7 +1588,9 @@ async function connect(
 	if (!isConfigured(state.gateway)) {
 		state.models = [];
 		state.knownActive = undefined;
+		state.activeManagedBy = undefined;
 		state.activeLaunch = undefined;
+		state.activeLoras = undefined;
 		state.lastError = undefined;
 		registerGateway(pi, state);
 		return { configured: false, reachable: false, count: 0 };
@@ -1588,11 +1622,19 @@ function syncActiveFromStatus(state: GatewayState, status?: GatewayStatus | null
 	if (!status) return;
 	if (status.status === "ready" && status.active_model) {
 		state.knownActive = status.active_model;
+		state.activeManagedBy = status.managed_by ?? undefined;
 		state.activeLaunch = status.launch ?? undefined;
 		state.activeLoras = status.model?.lora_adapters ?? status.launch?.lora_adapters ?? undefined;
 		if (ctx) setStatusSafe(ctx, formatLoraStatusBar(state.activeLoras));
+	} else if (status.status === "loading" && status.loading_model) {
+		state.knownActive = undefined;
+		state.activeManagedBy = status.managed_by ?? undefined;
+		state.activeLaunch = undefined;
+		state.activeLoras = undefined;
+		if (ctx) setStatusSafe(ctx, `⏳ AutoTuner lädt ${modelName(state, status.loading_model)} …`);
 	} else if (status.status === "idle") {
 		state.knownActive = undefined;
+		state.activeManagedBy = undefined;
 		state.activeLaunch = undefined;
 		state.activeLoras = undefined;
 		if (ctx) setStatusSafe(ctx, undefined);
@@ -1631,6 +1673,7 @@ function switchModel(
 		.then(async (status) => {
 			const activeId = status.active_model ?? modelId;
 			state.knownActive = activeId;
+			state.activeManagedBy = status.managed_by ?? undefined;
 			state.activeLaunch = status.launch ?? undefined;
 			state.activeLoras = status.model?.lora_adapters ?? status.launch?.lora_adapters ?? undefined;
 			state.lastError = undefined;
@@ -1647,7 +1690,8 @@ function switchModel(
 			// A model that was already active before this request (started from
 			// AutoTuner's GUI or by another client) is not ours to unload on quit.
 			const activeSince = typeof status.active_since === "number" ? status.active_since * 1000 : undefined;
-			if (activeSince === undefined || activeSince >= startedAt - 2_000) setLoadedByPi(true);
+			const startedByThisCall = activeSince === undefined || activeSince >= startedAt - 2_000;
+			if (status.managed_by !== "manual" && startedByThisCall) setLoadedByPi(true);
 			const seconds = Math.round((Date.now() - startedAt) / 1000);
 			notifySafe(ctx, seconds >= 2 ? `✅ AutoTuner: ${label} bereit (${seconds} s)` : `✅ AutoTuner: ${label} bereit`, "info");
 			return status;
@@ -1656,6 +1700,7 @@ function switchModel(
 			if (error instanceof AutoTunerApiError && POST_STOP_FAILURE_CODES.has(error.code)) {
 				// AutoTuner already stopped the previous llama-server before failing.
 				state.knownActive = undefined;
+				state.activeManagedBy = undefined;
 				state.activeLaunch = undefined;
 				state.activeLoras = undefined;
 			}
@@ -1728,7 +1773,7 @@ async function restoreLastModel(
 }
 
 const USAGE = [
-	"Verwendung: /autotuner [status|models|switch <model-id> [--runtime <id>] [--restart]|lora [list|on <name> [scale]|off <name>|scale <name> <val>|apply ...|clear]|last|settings [model-id]|set <key=value ...> [--model <id>] [--restart]|reset [model-id] [--restart]|stop|runtimes|refresh|health|help]",
+	"Verwendung: /autotuner [status|models|switch <model-id> [--runtime <id>] [--restart]|lora [list|on <name> [scale]|off <name>|scale <name> <val>|apply ...|clear]|last|settings [model-id]|set <key=value ...> [--model <id>] [--restart]|reset [model-id] [--restart]|stop [--force]|runtimes|refresh|health|help]",
 	"Ohne Argument öffnet sich die Modellauswahl; /model listet dieselben Modelle unter dem Provider AutoTuner.",
 ].join("\n");
 
@@ -1955,18 +2000,21 @@ async function dispatchAutotunerSubcommand(
 		models: async () => {
 			try {
 				const { models, status } = await fetchCatalogue(state.gateway);
+				syncActiveFromStatus(state, status, ctx);
 				if (models.length === 0) {
 					ctx.ui.notify("AutoTuner meldet keine Modelle. Läuft der Modell-Scan noch?", "warning");
 					return;
 				}
-				ctx.ui.notify(formatCatalogue(models, status?.active_model).join("\n"), "info");
+				ctx.ui.notify(formatCatalogue(models, status?.active_model, state.lastModelId).join("\n"), "info");
 			} catch (error) {
 				ctx.ui.notify(describeError(error, state.gateway), "error");
 			}
 		},
 		runtimes: async () => {
 			try {
-				const payload = await gatewayRequest<RuntimesResponse>(state.gateway, "GET", "/api/v1/runtimes");
+				const payload = await gatewayRequest<RuntimesResponse>(state.gateway, "GET", "/api/v1/runtimes", {
+					timeoutMs: RUNTIMES_TIMEOUT_MS,
+				});
 				const lines = formatRuntimes(payload);
 				ctx.ui.notify(
 					lines.length > 0 ? `${lines.join("\n")}\n● aktiv · ◆ Toolbar-Standard` : "AutoTuner meldet keine llama-server-Builds.",
@@ -1988,15 +2036,46 @@ async function dispatchAutotunerSubcommand(
 		set: () => handleSetCommand(state, ctx, argument),
 		reset: () => handleResetCommand(state, ctx, argument),
 		stop: async () => {
+			const force = splitCommandTokens(argument).includes("--force");
 			try {
-				await gatewayRequest<GatewayStatus>(state.gateway, "POST", "/api/v1/stop", { timeoutMs: SWITCH_TIMEOUT_MS });
+				await gatewayRequest<GatewayStatus>(state.gateway, "POST", "/api/v1/stop", {
+					body: force ? { force: true } : {},
+					timeoutMs: SWITCH_TIMEOUT_MS,
+				});
+				const postStop = await fetchStatus(state.gateway).catch(() => undefined);
+				if (postStop?.status === "ready" && postStop.active_model && postStop.managed_by === "manual") {
+					syncActiveFromStatus(state, postStop, ctx);
+					setLoadedByPi(false);
+					const label = modelName(state, postStop.active_model);
+					ctx.ui.notify(
+						`AutoTuner: Kein API-verwalteter Server aktiv — manuell gestartetes Modell (${label}) bleibt aktiv (zum Stoppen: /autotuner stop --force).`,
+						"info",
+					);
+					return;
+				}
 				state.knownActive = undefined;
+				state.activeManagedBy = undefined;
 				state.activeLaunch = undefined;
 				state.activeLoras = undefined;
 				setStatusSafe(ctx, undefined);
 				setLoadedByPi(false);
-				ctx.ui.notify("AutoTuner: API-verwalteter llama-server gestoppt.", "info");
+				ctx.ui.notify(
+					force ? "AutoTuner: llama-server gestoppt." : "AutoTuner: API-verwalteter llama-server gestoppt.",
+					"info",
+				);
 			} catch (error) {
+				if (error instanceof AutoTunerApiError && error.code === "manual_server_protected") {
+					const current = await fetchStatus(state.gateway).catch(() => undefined);
+					syncActiveFromStatus(state, current, ctx);
+					setLoadedByPi(false);
+					const activeId = current?.active_model ?? current?.loading_model ?? state.knownActive;
+					const label = activeId ? modelName(state, activeId) : "aktuell";
+					ctx.ui.notify(
+						`AutoTuner: Manuell gestartetes Modell (${label}) ist geschützt und bleibt aktiv (zum Stoppen: /autotuner stop --force).`,
+						"warning",
+					);
+					return;
+				}
 				ctx.ui.notify(describeError(error, state.gateway), "error");
 			}
 		},
@@ -2036,6 +2115,7 @@ export default async function (pi: ExtensionAPI) {
 		gateway: { root: `http://127.0.0.1:${DEFAULT_PORT}`, token: "", enabled: undefined, source: "default" },
 		models: [],
 		knownActive: undefined,
+		activeManagedBy: undefined,
 		lastModelId: persistedOnLoad?.lastModelId,
 		restoreOnStart: persistedOnLoad?.restoreOnStart ?? false,
 		restoringStartupModel: false,
@@ -2061,18 +2141,49 @@ export default async function (pi: ExtensionAPI) {
 			// AutoTuner may have been started or its API enabled after Pi loaded.
 			await connect(pi, state);
 		}
+		const liveStatus = isConfigured(state.gateway)
+			? await fetchStatus(state.gateway).catch(() => undefined)
+			: undefined;
+		syncActiveFromStatus(state, liveStatus, ctx);
+		const liveModelId =
+			liveStatus?.status === "ready" && liveStatus.active_model
+				? liveStatus.active_model
+				: liveStatus?.status === "loading" && liveStatus.loading_model
+					? liveStatus.loading_model
+					: undefined;
+		if (liveModelId && !state.models.some((model) => model.id === liveModelId)) {
+			// Newly scanned manual model may have started after Pi booted.
+			await connect(pi, state);
+			syncActiveFromStatus(state, liveStatus, ctx);
+		}
 		const reason = event?.reason;
-		const shouldRestore =
+		const canAutoSelect =
 			ctx.hasUI &&
-			restoreLastModelEnabled() &&
 			(reason === "startup" || reason === "new") &&
-			state.restoreOnStart &&
-			!!state.lastModelId &&
-			ctx.model?.provider !== PROVIDER_ID &&
 			!(reason === "startup" && hasExplicitCliModelOverride()) &&
 			!hasExistingSessionHistory(ctx) &&
 			isConfigured(state.gateway) &&
 			state.models.length > 0;
+		if (canAutoSelect && autoSelectActiveEnabled() && liveModelId) {
+			const alreadySelected = ctx.model?.provider === PROVIDER_ID && ctx.model.id === liveModelId;
+			const adopted = alreadySelected || (await restoreLastModel(pi, state, ctx, liveModelId));
+			if (adopted) {
+				const label = modelName(state, liveModelId);
+				const manualHint = liveStatus?.managed_by === "manual" ? " · manuell gestartet" : "";
+				const msg =
+					liveStatus?.status === "loading"
+						? `⏳ AutoTuner lädt bereits ${label}${manualHint} — aktiv ausgewählt.`
+						: `● AutoTuner: laufendes Modell erkannt (${label}${manualHint}).`;
+				notifySafe(ctx, msg, "info");
+				return;
+			}
+		}
+		const shouldRestore =
+			canAutoSelect &&
+			restoreLastModelEnabled() &&
+			state.restoreOnStart &&
+			!!state.lastModelId &&
+			ctx.model?.provider !== PROVIDER_ID;
 		if (shouldRestore && state.lastModelId) {
 			const restored = await restoreLastModel(pi, state, ctx, state.lastModelId);
 			if (restored) {

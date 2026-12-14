@@ -197,6 +197,17 @@ per-model launch setting; the extension only asks for a model ID.
   opens while the provider is unconfigured and on every session start, and the
   provider is re-registered with the real token right after the refresh, so no
   Pi restart or `/autotuner refresh` is needed once AutoTuner is running.
+- **Auto-detect running or loading AutoTuner models (v4.1).** On fresh
+  interactive startup or `/new` (when `ctx.hasUI` and no explicit
+  `--model`/`--provider` CLI flags or existing conversation messages are
+  present), `autotuner.ts` queries `GET /api/v1/status` first. If AutoTuner
+  already has a ready or currently loading model — including one started
+  manually from AutoTuner's GUI (`managed_by: "manual"`) — Pi selects it
+  immediately without triggering a duplicate `/api/v1/switch`, preserves your
+  persisted `lastModelId` / `restoreOnStart` preference, populates live LoRA and
+  tuning status, and refuses to stop or auto-unload manual servers on quit or
+  plain `/autotuner stop` (use `/autotuner stop --force` to explicitly stop a
+  manual server; `AUTOTUNER_AUTO_SELECT_ACTIVE=0` disables startup adoption).
 - **Remember last AutoTuner model (v3.8).** Whenever an AutoTuner model is
   started interactively (via `/autotuner`, `/autotuner switch`, `/model`, or a
   chat request), `autotuner.ts` records its model ID in the local gitignored
@@ -583,6 +594,15 @@ The runtime dependency audit still reports **two pre-existing findings**:
 `hono` 4.13.1 (moderate) and `smol-toml` 1.7.0 (high). The v3.0 lockfile produces
 the same findings; this scoped repair does not remediate them. The editor-only
 production audit reports zero findings.
+
+#### v4.1: Auto-Detect Active / Manually Started AutoTuner Models & Control API Hardening
+
+- **Startup & `/new` adoption of already-running AutoTuner models (`agent/extensions/autotuner.ts`)**:
+  - `session_start` queries `GET /api/v1/status` before falling back to saved `lastModelId` or cloud defaults: if AutoTuner already has a `ready` or `loading` model — including manually GUI-launched servers exposed by **AutoTuner v5.8.0** with `managed_by: "manual"` — Pi automatically adopts it via `pi.setModel(...)` with zero redundant `/api/v1/switch`, preserves user `autotuner-state.json` preferences, and populates `knownActive`, `activeLaunch`, and live LoRA status immediately (`AUTOTUNER_AUTO_SELECT_ACTIVE=0` opts out; headless, resumed/forked, existing-history, and explicit CLI `--model`/`--provider` sessions stay untouched).
+- **Manual-server ownership & stop protection**:
+  - `switchModel` never marks `managed_by: "manual"` servers as Pi-owned, so quitting Pi never unloads a manually launched server.
+  - `/autotuner stop` reports `409 manual_server_protected` safely without clearing active state; added `/autotuner stop --force` for explicit teardown.
+  - Raised gateway timeouts (`settings` 35 s, `lora` 15 s, `runtimes` 15 s), retried `refreshModels` credential discovery on `unreachable` (port changes), added `loading` status bar updates, and handled `model_stopped` / `backend_unreachable`.
 
 #### v4.0: Live LoRA Hot-Swap via AutoTuner v5.7.9 & Fallow Codebase Cleanup
 
