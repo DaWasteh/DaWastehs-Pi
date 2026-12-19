@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
   "enabled": true,
-  "routing": { "maxSkills": 3, "maxSkillsLocal": 1, "maxLocalSystemPromptBytes": 900, "minScore": 2 },
+  "routing": { "maxSkills": 3, "maxSkillsLocal": 1, "maxLocalSystemPromptBytes": 1024, "minScore": 2 },
   "localTools": { "enabled": true, "interactiveOnly": true, "keep": ["read", "bash", "edit", "write", "capability_route"], "blocked": ["skill_manage"] }
 }

@@ -32,7 +32,7 @@ const DIRECT_PROHIBITION_PATTERN = /\b(?:(?:do\s+not|don['’]?t|never|must\s+no
 export const DEFAULT_GOVERNOR_CONFIG: GovernorConfig = {
   schemaVersion: 2,
   enabled: true,
-  routing: { maxSkills: 3, maxSkillsLocal: 1, maxLocalSystemPromptBytes: 900, minScore: 2 },
+  routing: { maxSkills: 3, maxSkillsLocal: 1, maxLocalSystemPromptBytes: 1024, minScore: 2 },
   localTools: {
     enabled: true,
     interactiveOnly: true,
@@ -94,16 +94,32 @@ function nameTokens(name: string): Set<string> {
   return new Set(name.toLowerCase().split(/[^a-z0-9äöüß]+/i).filter(Boolean));
 }
 
+const EXCLUSION_CLAUSE_PATTERN = /^(?:manual-only\s*[:,-]?\s*)?(?:do\s+not\s+(?:use|load|apply|treat|turn)|don['’]t\s+(?:use|load|apply|treat|turn)|never\s+(?:use|load|apply|for)|not\s+for\b|nicht\s+(?:für|fuer|verwenden|nutzen|laden|anwenden)|niemals\s+(?:für|fuer|verwenden|nutzen))/i;
+
 /**
- * Deterministic lexical routing score. Only whole name tokens and metadata
- * tokens count; a bare substring of a name ("ok" inside "smoke") never does,
+ * Strips negative-trigger exclusion clauses ("Do not use for ...", "nicht für ...")
+ * before positive lexical scoring so explicit exclusions never cause false-positive
+ * routing matches (Skill++, 2026).
+ */
+export function positiveDescriptionText(description: string): string {
+  const kept = description
+    .split(/(?:\.\s+|[;—–]+|,\s+(?=(?:do\s+not|don['’]t|never|not\s+for|manual-only|nicht|niemals)\b))/i)
+    .map((clause) => clause.trim())
+    .filter((clause) => clause.length > 0 && !EXCLUSION_CLAUSE_PATTERN.test(clause));
+  return kept.length > 0 ? kept.join(" ") : description;
+}
+
+/**
+ * Deterministic lexical routing score. Only whole name tokens and positive
+ * metadata tokens count; negative exclusion clauses ("Do not use for ...") are
+ * stripped first, a bare substring of a name ("ok" inside "smoke") never counts,
  * and two-character tokens are too ambiguous to route a skill on their own.
  */
 export function scoreSkillForPrompt(prompt: string, name: string, description: string): number {
   const terms = new Set(routingTokens(prompt));
   const normalizedName = name.toLowerCase();
   const nameParts = nameTokens(name);
-  const metadata = [...new Set(routingTokens(`${name} ${description}`))];
+  const metadata = [...new Set(routingTokens(`${name} ${positiveDescriptionText(description)}`))];
   const metadataSet = new Set(metadata);
   let score = 0;
   for (const term of terms) {
@@ -119,14 +135,57 @@ export function scoreSkillForPrompt(prompt: string, name: string, description: s
   return score;
 }
 
+function matchedTermsForSkill(promptTerms: string[], name: string, description: string): string[] {
+  const positiveTokens = routingTokens(`${name} ${positiveDescriptionText(description)}`);
+  const positiveSet = new Set(positiveTokens);
+  return promptTerms.filter((term) => positiveSet.has(term) || (term.length >= 3 && positiveTokens.some((candidate) => candidate.length >= 3 && Math.max(candidate.length, term.length) >= 4 && (candidate.startsWith(term) || term.startsWith(candidate)))));
+}
+
+/**
+ * Deterministic skill ranking with query-residual submodular diversity reranking
+ * for multi-skill cloud selection (`limit > 1`), preventing near-duplicate siblings
+ * from crowding out complementary skills on multi-topic prompts (BPS / DSR, 2026).
+ */
 export function rankSkills(prompt: string, skills: Skill[], minScore: number, limit: number): RankedSkill[] {
-  return skills.map((skill) => ({
+  const promptTerms = [...new Set(routingTokens(prompt))];
+  const candidates = skills.map((skill) => ({
     skill,
     score: scoreSkillForPrompt(prompt, skill.name, skill.description),
-    matchedTerms: routingTokens(prompt).filter((term) => routingTokens(`${skill.name} ${skill.description}`).includes(term)),
+    matchedTerms: matchedTermsForSkill(promptTerms, skill.name, skill.description),
   })).filter((row) => row.score >= minScore)
-    .sort((a, b) => b.score - a.score || a.skill.name.localeCompare(b.skill.name))
-    .slice(0, limit);
+    .sort((a, b) => b.score - a.score || a.skill.name.localeCompare(b.skill.name));
+
+  if (limit <= 1 || candidates.length <= 1) return candidates.slice(0, limit);
+
+  const selected: RankedSkill[] = [candidates[0]];
+  const remaining = candidates.slice(1);
+  const covered = new Set(candidates[0].matchedTerms.filter((term) => term.length >= 3));
+
+  while (selected.length < limit && remaining.length > 0) {
+    let bestIndex = 0;
+    let bestUtility = -Infinity;
+    for (let index = 0; index < remaining.length; index++) {
+      const row = remaining[index];
+      const substantive = row.matchedTerms.filter((term) => term.length >= 3);
+      const novel = substantive.filter((term) => !covered.has(term)).length;
+      const coveredHits = substantive.length - novel;
+      const utility = row.score + novel * 3 - (novel === 0 && coveredHits > 0 ? 2 : 0);
+      const currentBest = remaining[bestIndex];
+      if (
+        utility > bestUtility
+        || (utility === bestUtility && (row.score > currentBest.score || (row.score === currentBest.score && row.skill.name.localeCompare(currentBest.skill.name) < 0)))
+      ) {
+        bestUtility = utility;
+        bestIndex = index;
+      }
+    }
+    const [picked] = remaining.splice(bestIndex, 1);
+    selected.push(picked);
+    for (const term of picked.matchedTerms) {
+      if (term.length >= 3) covered.add(term);
+    }
+  }
+  return selected;
 }
 
 export function auditSkillText(text: string, options: { scope?: "global" | "project"; maxChars?: number } = {}): StaticAudit {

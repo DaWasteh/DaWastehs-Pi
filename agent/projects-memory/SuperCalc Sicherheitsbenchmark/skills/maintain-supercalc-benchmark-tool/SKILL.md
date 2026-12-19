@@ -1,8 +1,8 @@
 ---
 name: maintain-supercalc-benchmark-tool
-description: "Build and verify the SuperCalc .NET 10 benchmark CLI/WPF harness. Use when modifying Core/Cli/App/Tests, scorer/parser, llama.cpp client, prompt builder, report writer, archive migration, CI, or Linux/Wine launch scripts. Manual-only; do not use for unrelated work."
-version: 2
-updated: "2026-08-17"
+description: "Build and verify the SuperCalc .NET 10 benchmark CLI/WPF harness (Core/Cli/App/Tests, scorer/parser, llama.cpp client, reports, migrations, CI, Wine scripts). Manual-only; do not use for unrelated work."
+version: 3
+updated: "2026-12-19"
 skill-governor-tier: manual
 skill-governor-risk: high
 disable-model-invocation: true

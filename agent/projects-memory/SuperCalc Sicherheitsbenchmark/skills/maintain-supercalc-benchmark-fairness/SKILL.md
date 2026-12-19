@@ -1,8 +1,8 @@
 ---
 name: maintain-supercalc-benchmark-fairness
-description: "Maintain SuperCalc hidden benchmark content and fairness. Use when changing enhanced_calc.cpp vulnerabilities, enhanced_exploits.md, hidden ground truth, severity/counts, or scorer-facing evidence definitions. Manual-only; do not use for unrelated work."
-version: 2
-updated: "2026-08-17"
+description: "Maintain SuperCalc hidden benchmark content and fairness (enhanced_calc.cpp, enhanced_exploits.md, ground truth, severity/counts, scorer evidence). Manual-only; do not use for unrelated work."
+version: 3
+updated: "2026-12-19"
 skill-governor-tier: manual
 skill-governor-risk: critical
 disable-model-invocation: true

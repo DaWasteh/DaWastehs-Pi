@@ -216,15 +216,24 @@ test("token-speed maps max thinking level to thinkingMax and stargate-sg1 uses P
   assert.ok(themeJson.colors.scrollbarThumb);
 });
 
-test("every published skill fits within the 900-byte local prompt budget even with a 60-char cwd", async () => {
+test("every published skill fits within 900 B (descriptor) and 1024 B (with Pi 1.9.1+/1.10.0 <model>) even with a 60-char cwd", async () => {
   const { parseFrontmatterField } = await import("../extensions/skill-governor/policy.ts");
   const agentRoot = fileURLToPath(new URL("../", import.meta.url));
   const compactBase = "You are Pi, a coding agent. Obey exact user requirements and repository evidence. Before edits, read applicable AGENTS.md, CLAUDE.md, and PLAN.md. Use schema-valid active-tool calls; trust real results. Make the smallest complete safe change. Fix validator errors before success. Use capability_route for hidden skills/tools.\ncwd: H:\\LAB\\DaWastehs-ComfyUI-Bundle\\subproject-directory-example";
+  const modelSample = "\n<model>\nYou are powered by the model Qwen3.8 27B UD Q4_K_XL (id: qwen3.8-27b-ud-q4_k_xl--070c07e1dd, provider: autotuner).\n</model>";
   const baseBytes = Buffer.byteLength(compactBase, "utf8");
+  const modelBytes = Buffer.byteLength(modelSample, "utf8");
 
   async function walk(dir) {
     const out = [];
-    for (const entry of await readdir(dir, { withFileTypes: true })) {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch (err) {
+      if (err?.code === "ENOENT") return out;
+      throw err;
+    }
+    for (const entry of entries) {
       const full = join(dir, entry.name);
       if (entry.isDirectory()) out.push(...await walk(full));
       else if (entry.name === "SKILL.md") out.push(full);
@@ -232,16 +241,24 @@ test("every published skill fits within the 900-byte local prompt budget even wi
     return out;
   }
 
-  const files = [...await walk(join(agentRoot, "skills")), ...await walk(join(agentRoot, "projects-memory"))];
-  assert.ok(files.length >= 90);
+  const files = [
+    ...await walk(join(agentRoot, "skills")),
+    ...await walk(join(agentRoot, "pi-hermes-memory", "skills")),
+    ...await walk(join(agentRoot, "projects-memory")),
+  ];
+  assert.ok(files.length >= 105);
   const oversized = [];
+  const oversizedWithModel = [];
   for (const file of files) {
     const text = await readFile(file, "utf8");
     const name = parseFrontmatterField(text, "name") ?? "";
     const description = parseFrontmatterField(text, "description") ?? "";
     const descriptor = `\n<routed-skill>\nname: ${name}\ndescription: ${description}\npath: ${resolve(file)}\nRead this path when relevant.\n</routed-skill>`;
     const total = baseBytes + Buffer.byteLength(descriptor, "utf8");
+    const totalWithModel = total + modelBytes;
     if (total > 900) oversized.push(`${file} (${total} B)`);
+    if (totalWithModel > 1024) oversizedWithModel.push(`${file} (${totalWithModel} B)`);
   }
-  assert.deepEqual(oversized, [], "Skills exceeding 900-byte local prompt budget");
+  assert.deepEqual(oversized, [], "Skills exceeding 900-byte local prompt descriptor budget");
+  assert.deepEqual(oversizedWithModel, [], "Skills exceeding 1024-byte local prompt budget with <model>");
 });

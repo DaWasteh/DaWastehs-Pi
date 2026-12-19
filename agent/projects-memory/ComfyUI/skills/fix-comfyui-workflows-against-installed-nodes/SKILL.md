@@ -1,8 +1,8 @@
 ---
 name: fix-comfyui-workflows-against-installed-nodes
-description: "Validate and repair ComfyUI UI-format workflows against the actually installed L:/ComfyUI nodes/extensions. Use when LLM-generated workflows have fictional node names, bad widget values, broken links, or loader/model mismatches. Do not use for unrelated work."
-version: 2
-updated: "2026-08-17"
+description: "Validate and repair ComfyUI UI workflows against installed ComfyUI nodes/extensions (fictional nodes, bad widgets, broken links, loader/model mismatches). Do not use for unrelated work."
+version: 3
+updated: "2026-12-19"
 skill-governor-tier: auto
 skill-governor-risk: medium
 ---

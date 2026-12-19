@@ -51,6 +51,7 @@ sessions/
 # Keep Hermes memory databases/user memories private, but publish reusable skills.
 agent/pi-hermes-memory/*
 !agent/pi-hermes-memory/skills/
+agent/pi-hermes-memory/skills/**/*
 !agent/pi-hermes-memory/skills/**/
 !agent/pi-hermes-memory/skills/**/SKILL.md
 

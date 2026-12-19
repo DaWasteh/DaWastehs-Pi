@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { beforeEach } from "node:test";
 
 const TOKEN = "test-token-0123456789abcdef";
 
@@ -298,7 +298,15 @@ const ENV_KEYS = ["AUTOTUNER_API_URL", "AUTOTUNER_API_KEY", "AUTOTUNER_CONTROL_A
 // influence (or get modified by) tests.
 const EMPTY_DATA_DIR = await mkdtemp(join(tmpdir(), "autotuner-ext-empty-data-"));
 const EMPTY_AGENT_DIR = await mkdtemp(join(tmpdir(), "autotuner-ext-empty-agent-"));
+const ORIGINAL_DATA_DIR = process.env.AUTOTUNER_DATA_DIR;
+const ORIGINAL_AGENT_DIR = process.env.PI_CODING_AGENT_DIR;
+process.env.AUTOTUNER_DATA_DIR = EMPTY_DATA_DIR;
+process.env.PI_CODING_AGENT_DIR = EMPTY_AGENT_DIR;
 process.on("exit", () => {
+	if (ORIGINAL_DATA_DIR === undefined) delete process.env.AUTOTUNER_DATA_DIR;
+	else process.env.AUTOTUNER_DATA_DIR = ORIGINAL_DATA_DIR;
+	if (ORIGINAL_AGENT_DIR === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = ORIGINAL_AGENT_DIR;
 	for (const dir of [EMPTY_DATA_DIR, EMPTY_AGENT_DIR]) {
 		try {
 			rmSync(dir, { recursive: true, force: true });
@@ -308,6 +316,9 @@ process.on("exit", () => {
 	}
 });
 const cleanEnv = { ...Object.fromEntries(ENV_KEYS.map((key) => [key, undefined])), AUTOTUNER_DATA_DIR: EMPTY_DATA_DIR, PI_CODING_AGENT_DIR: EMPTY_AGENT_DIR };
+beforeEach(async () => {
+	await rm(join(EMPTY_AGENT_DIR, "autotuner-state.json"), { force: true });
+});
 
 test("credential discovery prefers the sidecar, scans the large settings file without JSON.parse, and honours disabled flags", async () => {
 	const { parseSettingsCredentials, parseSidecar, resolveGateway, isConfigured, normalizeRoot } = await import("../extensions/autotuner.ts");
@@ -422,7 +433,7 @@ test("startup without credentials registers an empty provider and never contacts
 		const registration = providers.at(-1);
 		assert.deepEqual(registration.config.models, []);
 		assert.equal(registration.config.apiKey, "autotuner-not-configured");
-		assert.deepEqual([...handlers.keys()], ["session_start", "model_select", "before_provider_request", "session_shutdown"]);
+		assert.deepEqual([...handlers.keys()], ["session_start", "model_select", "before_agent_start", "before_provider_request", "session_shutdown"]);
 
 		// Selecting an AutoTuner model without credentials yields a setup hint instead of a request.
 		const { ctx, notifications } = fakeContext();
@@ -1261,5 +1272,146 @@ test("refreshModels recovers seamlessly when AutoTuner changes port in control_a
 		await gw1.close().catch(() => undefined);
 		await gw2.close().catch(() => undefined);
 		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("unified last-model memory persists and restores subscription (Abo), API, and AutoTuner choices without background hijacking", async () => {
+	const neon = { provider: "google-ai-ultra", id: "gemini-4-neon", name: "Gemini 4 Neon" };
+	const hydrogen = { provider: "google-ai-ultra", id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" };
+	const glm = { provider: "zai", id: "glm-5.2", name: "GLM-5.2" };
+	const qwen = { provider: "autotuner", id: "qwen3.8-27b", name: "Qwen3.8 27B" };
+	const gemma = { provider: "autotuner", id: "gemma-4-31b", name: "Gemma 4 31B" };
+	const gateway = await startFakeGateway({ active: "gemma-4-31b", managedBy: "manual" });
+	const agentDir = await mkdtemp(join(tmpdir(), "autotuner-ext-unified-"));
+	try {
+		const module = await import("../extensions/autotuner.ts");
+		const env = { ...cleanEnv, AUTOTUNER_API_URL: gateway.root, AUTOTUNER_API_KEY: TOKEN, PI_CODING_AGENT_DIR: agentDir };
+
+		// parsePersistedState accepts subscription/API-only state even when no AutoTuner model was ever used.
+		const parsedAbo = module.parsePersistedState(
+			JSON.stringify({ schema: 1, restoreOnStart: false, lastProvider: "google-ai-ultra", lastSelectedModelId: "gemini-4-neon", updatedAt: 100 }),
+		);
+		assert.deepEqual(parsedAbo, {
+			schema: 1,
+			restoreOnStart: false,
+			lastProvider: "google-ai-ultra",
+			lastSelectedModelId: "gemini-4-neon",
+			lastExternalProvider: "google-ai-ultra",
+			lastExternalModelId: "gemini-4-neon",
+			updatedAt: 100,
+		});
+
+		await withEnv(env, async () => {
+			// 1. User selects a subscription (Abo) model via /model (persist: false in Pi 1.10).
+			const first = fakePi();
+			await module.default(first.api);
+			const c1 = fakeContext({ model: hydrogen });
+			await first.handlers.get("model_select")({ type: "model_select", model: neon, previousModel: hydrogen, source: "set" }, c1.ctx);
+			const savedAbo = await module.readPersistedState();
+			assert.equal(savedAbo?.lastProvider, "google-ai-ultra");
+			assert.equal(savedAbo?.lastSelectedModelId, "gemini-4-neon");
+			assert.equal(savedAbo?.lastExternalProvider, "google-ai-ultra");
+			assert.equal(savedAbo?.lastExternalModelId, "gemini-4-neon");
+			assert.equal(savedAbo?.restoreOnStart, false);
+
+			// 2. Next fresh startup and /new restore Gemini 4 Neon even though Pi booted on Hydrogen
+			//    AND AutoTuner has a background manual model (Gemma) running!
+			const second = fakePi();
+			let c2;
+			second.api.setModel = async (model) => {
+				second.setModelCalls.push(model);
+				if (c2) c2.ctx.model = model;
+				await second.handlers.get("model_select")({ type: "model_select", model, previousModel: hydrogen, source: "set" }, c2.ctx);
+				return true;
+			};
+			await module.default(second.api);
+			c2 = fakeContext({
+				model: hydrogen,
+				sessionManager: { getEntries: () => [{ type: "model_change" }, { type: "thinking_level_change" }] },
+			});
+			c2.registry.set("google-ai-ultra/gemini-4-neon", neon);
+			c2.registry.set("google-ai-ultra/gemini-4-hydrogen", hydrogen);
+			c2.registry.set("zai/glm-5.2", glm);
+			c2.registry.set("autotuner/gemma-4-31b", gemma);
+			c2.registry.set("autotuner/qwen3.8-27b", qwen);
+
+			await second.handlers.get("session_start")({ type: "session_start", reason: "startup" }, c2.ctx);
+			assert.deepEqual(second.setModelCalls, [neon], "must restore subscription model and not hijack to background AutoTuner");
+			assert.equal(c2.ctx.model, neon);
+
+			// /new also preserves Gemini 4 Neon even with AutoTuner running in the background.
+			second.setModelCalls.length = 0;
+			c2.ctx.model = hydrogen;
+			await second.handlers.get("session_start")({ type: "session_start", reason: "new" }, c2.ctx);
+			assert.deepEqual(second.setModelCalls, [neon]);
+
+			// Explicit AUTOTUNER_AUTO_SELECT_ACTIVE=always still overrides when requested.
+			second.setModelCalls.length = 0;
+			c2.ctx.model = hydrogen;
+			await withEnv({ AUTOTUNER_AUTO_SELECT_ACTIVE: "always" }, () =>
+				second.handlers.get("session_start")({ type: "session_start", reason: "startup" }, c2.ctx),
+			);
+			assert.deepEqual(second.setModelCalls, [gemma]);
+
+			// 3. Cycling to an API model (zai/glm-5.2) persists and restores on next startup.
+			await second.handlers.get("model_select")({ type: "model_select", model: glm, previousModel: neon, source: "cycle" }, c2.ctx);
+			second.setModelCalls.length = 0;
+			c2.ctx.model = hydrogen;
+			await second.handlers.get("session_start")({ type: "session_start", reason: "startup" }, c2.ctx);
+			assert.deepEqual(second.setModelCalls, [glm]);
+
+			// 4. Selecting an AutoTuner model via model_select persists immediately (even before switch completes),
+			//    and chatting via before_agent_start on an adopted manual model persists it as the last model.
+			const third = fakePi();
+			await module.default(third.api);
+			const c3 = fakeContext({ model: gemma });
+			await third.handlers.get("model_select")({ type: "model_select", model: qwen, previousModel: glm, source: "set" }, c3.ctx);
+			const savedImmediate = await module.readPersistedState();
+			assert.equal(savedImmediate?.lastProvider, "autotuner");
+			assert.equal(savedImmediate?.lastSelectedModelId, "qwen3.8-27b");
+			assert.equal(savedImmediate?.lastModelId, "qwen3.8-27b");
+			assert.equal(savedImmediate?.restoreOnStart, true);
+			assert.equal(savedImmediate?.lastExternalProvider, "zai");
+			assert.equal(savedImmediate?.lastExternalModelId, "glm-5.2");
+
+			// Wait for the background switch kicked off by model_select to finish cleanly before next step.
+			await third.handlers.get("before_provider_request")({ type: "before_provider_request", payload: { model: "qwen3.8-27b", messages: [] } }, c3.ctx);
+
+			// Chatting on an adopted manual AutoTuner model (gemma) via before_agent_start records it too.
+			c3.ctx.model = gemma;
+			await third.handlers.get("before_agent_start")({ type: "before_agent_start", messageType: "user", prompt: "hi", systemPrompt: "base" }, c3.ctx);
+			const afterChat = await module.readPersistedState();
+			assert.equal(afterChat?.lastProvider, "autotuner");
+			assert.equal(afterChat?.lastModelId, "gemma-4-31b");
+			assert.equal(afterChat?.restoreOnStart, true);
+		});
+
+		// 5. When lastProvider is autotuner (restoreOnStart=true) and AutoTuner is closed/offline on startup,
+		//    Pi falls back to lastExternalProvider/lastExternalModelId (zai/glm-5.2) without erasing restoreOnStart.
+		await gateway.close();
+		await withEnv(env, async () => {
+			const offline = fakePi();
+			let c4;
+			offline.api.setModel = async (model) => {
+				offline.setModelCalls.push(model);
+				if (c4) c4.ctx.model = model;
+				await offline.handlers.get("model_select")({ type: "model_select", model, previousModel: hydrogen, source: "set" }, c4.ctx);
+				return true;
+			};
+			await module.default(offline.api);
+			c4 = fakeContext({
+				model: hydrogen,
+				sessionManager: { getEntries: () => [{ type: "model_change" }] },
+			});
+			c4.registry.set("zai/glm-5.2", glm);
+			await offline.handlers.get("session_start")({ type: "session_start", reason: "startup" }, c4.ctx);
+			assert.deepEqual(offline.setModelCalls, [glm], "offline AutoTuner should fall back to last API/Abo model");
+			const persistedAfterFallback = await module.readPersistedState();
+			assert.equal(persistedAfterFallback?.restoreOnStart, true, "offline fallback must preserve restoreOnStart for when AutoTuner returns");
+			assert.equal(persistedAfterFallback?.lastModelId, "gemma-4-31b");
+		});
+	} finally {
+		await gateway.close().catch(() => undefined);
+		await rm(agentDir, { recursive: true, force: true });
 	}
 });

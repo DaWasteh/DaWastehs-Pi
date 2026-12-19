@@ -19,6 +19,8 @@ few installed pi packages.
 │   ├── agents/                # custom roles; model routing lives in settings.json
 │   ├── prompts/plan.md        # lazy /plan workflow template
 │   ├── skills/                # global reusable Pi skills
+│   ├── pi-hermes-memory/
+│   │   └── skills/            # Hermes-extracted global reusable Pi skills
 │   ├── projects-memory/
 │   │   └── <project>/skills/  # project-scoped reusable Pi skills
 │   ├── npm/
@@ -197,27 +199,31 @@ per-model launch setting; the extension only asks for a model ID.
   opens while the provider is unconfigured and on every session start, and the
   provider is re-registered with the real token right after the refresh, so no
   Pi restart or `/autotuner refresh` is needed once AutoTuner is running.
-- **Auto-detect running or loading AutoTuner models (v4.1).** On fresh
-  interactive startup or `/new` (when `ctx.hasUI` and no explicit
-  `--model`/`--provider` CLI flags or existing conversation messages are
-  present), `autotuner.ts` queries `GET /api/v1/status` first. If AutoTuner
-  already has a ready or currently loading model — including one started
-  manually from AutoTuner's GUI (`managed_by: "manual"`) — Pi selects it
-  immediately without triggering a duplicate `/api/v1/switch`, preserves your
-  persisted `lastModelId` / `restoreOnStart` preference, populates live LoRA and
-  tuning status, and refuses to stop or auto-unload manual servers on quit or
-  plain `/autotuner stop` (use `/autotuner stop --force` to explicitly stop a
-  manual server; `AUTOTUNER_AUTO_SELECT_ACTIVE=0` disables startup adoption).
-- **Remember last AutoTuner model (v3.8).** Whenever an AutoTuner model is
-  started interactively (via `/autotuner`, `/autotuner switch`, `/model`, or a
-  chat request), `autotuner.ts` records its model ID in the local gitignored
-  `~/.pi/agent/autotuner-state.json`. The next fresh interactive Pi startup or
-  `/new` restores that model automatically when AutoTuner is reachable (without
-  pre-warming llama-server before the first prompt, and without overriding
-  headless subagents, resumed sessions, or explicit `--model`/`--provider` CLI
-  flags). Switching back to a non-AutoTuner provider clears auto-restore while
-  keeping the model ID available for `/autotuner last`; setting
-  `AUTOTUNER_RESTORE_LAST_MODEL=0` disables automatic startup restoration.
+- **Unified last-model memory across AutoTuner, subscriptions (Abos), and API (v4.2).**
+  Because Pi 1.9/1.10 passes `persist: false` for normal `/model` `Enter`,
+  `/model <name>`, model cycling (`Ctrl+P`), and extension `pi.setModel()` calls,
+  `autotuner.ts` records the last interactively selected or chatted model across
+  **all** providers (`autotuner`, subscriptions like `google-ai-ultra` /
+  `openai-codex` / `github-copilot`, and API providers) in gitignored
+  `~/.pi/agent/autotuner-state.json` (keeping tracked `agent/settings.json` clean).
+  On fresh interactive startup or `/new` (when `ctx.hasUI` and no explicit
+  `--model`/`--provider`/`--models` CLI override or existing session message
+  history is present):
+  - If the last chat ended on a subscription/API model, Pi restores that exact
+    model without being hijacked by a background/benchmark AutoTuner server
+    (set `AUTOTUNER_AUTO_SELECT_ACTIVE=always` to force adopting any running
+    AutoTuner server unconditionally).
+  - If the last chat ended on AutoTuner, Pi adopts an already-running/loading
+    AutoTuner model when current/manual (without triggering a duplicate
+    `/api/v1/switch` or claiming ownership of `managed_by: "manual"` GUI
+    servers) or lazily restores `lastModelId` when AutoTuner is idle. If
+    AutoTuner is closed/offline on startup, Pi falls back gracefully to your
+    last subscription/API model without clearing `restoreOnStart: true`.
+  - Chatting on an adopted manual AutoTuner model (`before_agent_start`) also
+    persists it for future startups; `AUTOTUNER_RESTORE_LAST_MODEL=0` disables
+    automatic restoration and `AUTOTUNER_AUTO_SELECT_ACTIVE=0` disables active
+    AutoTuner adoption. Manual GUI servers remain protected on quit and plain
+    `/autotuner stop` (use `/autotuner stop --force` for explicit teardown).
 - **Unload on quit.** A model that this Pi process loaded through the gateway is
   stopped again (`POST /api/v1/stop`, bounded to 10 s) when Pi quits. Session
   switches (`/new`, `/resume`, `/fork`, `/reload`) keep it, a model that was
@@ -328,19 +334,26 @@ so `http://localhost.example.com` is not local. `config.json` is validated
 field by field, `maxSkillsLocal` fills the byte budget with as many compact
 descriptors as fit, and the governor-owned tool delta is persisted as a session
 entry so `/reload` no longer loses the ability to restore hidden tools on the
-next cloud switch. The 900-byte bound covers the Governor's own output; package
-extensions that run later (Hermes memory policy, pix-optimizer modes) append
-their fragments afterwards and own that cost.
+next cloud switch. Since v4.2, the local prompt byte bound is **1,024 bytes**
+(1 KiB, ~256 tokens) so every published skill retains **both** its complete
+untruncated `<routed-skill>` metadata block **and** Pi 1.9.1+/1.10.0's `<model>`
+identity block simultaneously (preventing local reasoning models like Qwen4 35B
+A3B / Qwen3.8 from skipping thinking turns when a skill is routed). Routing also
+strips negative-trigger exclusion clauses (`Do not use for ...` / `nicht für ...`)
+before positive lexical scoring (`Skill++`, 2026) and applies query-residual
+submodular diversity reranking (`BPS`/`DSR`, 2026) for multi-skill cloud
+selection (`maxSkills: 3`). Package extensions that run later (Hermes memory
+policy, pix-optimizer modes) append their fragments afterwards and own that cost.
 
 With installed Pi 0.84.4 and the current `.pi` scope, the native automatic-skill
 prompt measured 7,924 characters (about 1,981 via coarse `chars / 4`). Ordinary
-local sessions now replace that boilerplate with a read-first prompt and one
-compact, untruncated metadata record only when the complete UTF-8 string remains
-at most 900 bytes. This leaves framing margin while conservatively staying below
-1,000 tokens for the target byte-based tokenizers; skill bodies remain lazy. An explicit CLI
-`customPrompt`/`appendSystemPrompt` has higher precedence and is never truncated;
-tool schemas and chat framing are separate provider input. The old v2.4 model
-benchmark was not rerun or relabeled as v2.7 evidence.
+local sessions now replace that boilerplate with a read-first prompt, one
+compact untruncated metadata record, and `<model>` identity only when the
+complete UTF-8 string remains at most 1,024 bytes (leaving ample margin below
+1,000 tokens even for byte-based tokenizers; skill bodies remain lazy). An
+explicit CLI `customPrompt`/`appendSystemPrompt` has higher precedence and is
+never truncated; tool schemas and chat framing are separate provider input. The
+old v2.4 model benchmark was not rerun or relabeled as v2.7 evidence.
 
 Since v3.8, `resources_discover` checks directory existence before returning
 global, Hermes, or project-memory skill paths and compares the home directory
@@ -409,6 +422,7 @@ Reusable Pi skills are intentionally tracked because they can help other users
 even on different systems:
 
 - `agent/skills/**/SKILL.md` — global skills
+- `agent/pi-hermes-memory/skills/**/SKILL.md` — Hermes-extracted global skills
 - `agent/projects-memory/*/skills/**/SKILL.md` — project-scoped skills
 
 Only the skill files are published; private memory files and session databases
@@ -594,6 +608,21 @@ The runtime dependency audit still reports **two pre-existing findings**:
 `hono` 4.13.1 (moderate) and `smol-toml` 1.7.0 (high). The v3.0 lockfile produces
 the same findings; this scoped repair does not remediate them. The editor-only
 production audit reports zero findings.
+
+#### v4.2: Unified Last-Model Memory (AutoTuner + Subscriptions + API), Pi 1.10.0 Alignment & 2026 Skill Research Upgrade
+
+- **Unified last-used model persistence across AutoTuner, subscriptions (Abos), and API (`agent/extensions/autotuner.ts`)**:
+  - Extended gitignored `~/.pi/agent/autotuner-state.json` (backward-compatible `schema: 1`) with `lastProvider`, `lastSelectedModelId`, `lastExternalProvider`, and `lastExternalModelId`, persisting immediately on interactive `model_select` (covering Pi 1.9/1.10's `persist: false` `/model` Enter, `/model <name>`, and `Ctrl+P` model switches), `switchModel` completion, and interactive `before_agent_start` (capturing chats on adopted manual AutoTuner models).
+  - Fixed v4.1's startup hijack bug: when the last chat ended on a subscription/API model (e.g. `google-ai-ultra/gemini-4-neon`, `openai-codex/...`, or an API provider), fresh startup and `/new` now restore that exact model instead of being hijacked by a background/manual AutoTuner server (`AUTOTUNER_AUTO_SELECT_ACTIVE=always` restores forced adoption if explicitly wanted).
+  - Added graceful offline fallback: when the last chat ended on AutoTuner (`restoreOnStart: true`) and AutoTuner is closed on next startup, Pi falls back to `lastExternalProvider`/`lastExternalModelId` without clearing `restoreOnStart: true` or `lastModelId`.
+  - Captured `statePath` at extension initialization and added module-level + `beforeEach` isolation in `agent/tests/autotuner.test.mjs`, eliminating a test leak that had overwritten the developer's live `~/.pi/agent/autotuner-state.json` with test fixture `"qwen3.8-27b"`.
+- **Pi 1.10.0 SDK & package alignment**:
+  - Aligned `agent/package.json` / `agent/package-lock.json` (`@earendil-works/pi-ai`, `@earendil-works/pi-coding-agent`, `@earendil-works/pi-tui`) to **`1.10.0`** and tracked current installed runtime packages (`@casualjim/pi-heimdall` `^0.3.37`, `pi-goal-x` `^0.37.1`, `pi-hermes-memory` `^0.13.1`, `pi-web-access` `^0.49.0`, `lastChangelogVersion: "1.10.0"`).
+- **2026 AI research & Cloud/Local skill upgrades (`agent/extensions/skill-governor/`, `agent/benchmarks/skill-governor/lint.mjs`, all 107 skills)**:
+  - Raised `maxLocalSystemPromptBytes` from `900` to **`1024`** bytes (`1 KiB`, ~256 tokens) in `policy.ts` and `agent/skill-governor/config.json` and enforced it in `lint.mjs` + `v36-regressions.test.mjs` so **all 107 skills** fit both `<routed-skill>` and Pi 1.9.1+/1.10.0's `<model>` identity section simultaneously (36 skills previously dropped `<model>`, causing local reasoning models to skip thinking turns).
+  - Added negative-trigger exclusion clause stripping (`positiveDescriptionText` — `Skill++`, Oct 2026) so `"Do not use for ..."` / `"nicht für ..."` exclusions never trigger false-positive routing matches, plus query-residual submodular diversity reranking (`BPS`/`DSR`, Aug–Sept 2026) so multi-topic Cloud prompts select complementary skills ahead of redundant near-duplicate siblings.
+  - Added `agent/pi-hermes-memory/skills/` to `lint.mjs` and brought all 6 Hermes-extracted skills under full governance (`skill-governor-tier`, `skill-governor-risk`, `disable-model-invocation` on high-risk maintenance/release skills, negative triggers, task precedence, Windows PowerShell portability, and typo fixes).
+  - Updated `pi-model-routing`, `amd-dual-gpu-inference`, `mcp-server-golden-rules`, `github-actions-pages-release-workflow`, `validate-local-pi-extensions`, `pi-windows-intercom-update-lock`, 4 Half-Life 3 skills (`exit 0`), and 4 long-description project skills for Pi 1.10.0, AutoTuner v5.8.x, PowerShell 5.1 portability, and seamless Cloud + Local execution.
 
 #### v4.1: Auto-Detect Active / Manually Started AutoTuner Models & Control API Hardening
 

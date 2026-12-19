@@ -1,8 +1,8 @@
 ---
 name: "github-actions-pages-release-workflow"
 description: "Add or fix GitHub Actions auto-release and Pages deploy in HTML game repos, or diagnose deploy-pages failures via annotations. Manual-only; do not use for unrelated CI or app edits."
-version: 3
-updated: "2026-11-21"
+version: 4
+updated: "2026-12-19"
 skill-governor-tier: manual
 skill-governor-risk: high
 disable-model-invocation: true
@@ -12,7 +12,7 @@ Load manually when adding an automatic GitHub Release job (on push to `main`) to
 
 ## Procedure
 1. Trigger on `push` (`main`), `pull_request`, and `workflow_dispatch`; remove any `on: release: published`. Add a `release` job with `needs: build`, `if: github.ref == 'refs/heads/main' && github.event_name == 'push'`, job-level `permissions: contents: write`, and `concurrency: group: release-${{ github.ref }}`.
-2. In `release`: checkout (`fetch-depth: 0`), download artifact, zip inside `release-artifacts` (`cd release-artifacts && zip -r "$archive" .`), export bare `echo "ARCHIVE=$archive" >> $GITHUB_ENV` (never `../$archive`), and create/update the release via `gh release` using `GH_TOKEN: ${{ github.token }}`.
+2. In `release` (Ubuntu bash runner): checkout (`fetch-depth: 0`), download artifact, zip inside `release-artifacts` (`cd release-artifacts && zip -r "$archive" .`), export bare `echo "ARCHIVE=$archive" >> $GITHUB_ENV` (never `../$archive`), and create/update the release via `gh release` using `GH_TOKEN: ${{ github.token }}`.
 3. Tag format: `v${{ env.GAME_VERSION }}.${{ github.run_number }}` (or `v${{ github.run_number }}` when no `GAME_VERSION` exists).
 4. Make releases idempotent: check `gh release view "$TAG"` first; if present run `gh release upload "$TAG" "$ARCHIVE" --clobber`, else `gh release create`.
 5. Keep the Pages job separate (`needs: build`, `concurrency: group: pages`). For repos without a build artifact (SuperCalc-style), split into `build` -> parallel `deploy` and `release`.

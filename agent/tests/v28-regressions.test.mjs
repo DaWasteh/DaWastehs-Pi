@@ -19,7 +19,7 @@ test("governor config validation degrades malformed fields to defaults instead o
 	assert.deepEqual(merged.localTools.keep, ["read", "bash", "edit", "write", "capability_route"]);
 	assert.deepEqual(merged.localTools.blocked, ["skill_manage"]);
 	assert.equal(merged.localTools.interactiveOnly, true);
-	assert.deepEqual(mergeConfig(null).routing, { maxSkills: 3, maxSkillsLocal: 1, maxLocalSystemPromptBytes: 900, minScore: 2 });
+	assert.deepEqual(mergeConfig(null).routing, { maxSkills: 3, maxSkillsLocal: 1, maxLocalSystemPromptBytes: 1024, minScore: 2 });
 });
 
 test("local provider detection covers the AutoTuner gateway and anchors loopback origins", () => {

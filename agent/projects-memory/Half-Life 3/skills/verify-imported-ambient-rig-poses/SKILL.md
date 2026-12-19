@@ -29,6 +29,6 @@ Use when adding imported local Source creatures/aircraft, native motion clips, c
 - Choose far ridge paths within rendered terrain bounds and hide actors approaching500m rather than assuming terrain exists650m outside the map.
 
 ## Verification
-1. Native AMBIENT_LIFE_OK and empty AMBIENT_LIFE_OK exit0 with no ERROR/WARNING lines.
-2. Actual animated walker body is upright and feet near ground; container root world scale remains1.
+1. Native AMBIENT_LIFE_OK and empty AMBIENT_LIFE_OK exit 0 with no ERROR/WARNING lines.
+2. Actual animated walker body is upright and feet near ground; container root world scale remains 1.
 3. Saved four real native-resolution PNGs show actual skins, all walker legs, and correctly sized hanging cargo on the confirmed R9700.

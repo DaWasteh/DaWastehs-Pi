@@ -29,6 +29,6 @@ Use for substantial vessel/setpiece changes during concurrent Claude/Astra valid
 
 ## Verification
 1. Canonical source SHA remains unchanged throughout private work.
-2. Private fallback and native logs both exit0 with no diagnostics before handoff.
+2. Private fallback and native logs both exit 0 with no diagnostics before handoff.
 3. Actual capsule reaches every required waypoint and native spawn markers have real floor support.
 4. Handoff file includes final source paths, source hashes, marker deltas, test commands/results and actual image paths.

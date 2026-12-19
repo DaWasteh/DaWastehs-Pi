@@ -1,8 +1,8 @@
 ---
 name: "amd-dual-gpu-inference"
 description: "Choose llama.cpp/Vulkan devices, tensor splits, KV/context budgets, and benchmarks for Pandaking's RX 9070 XT 16 GB plus R9700 32 GB. Do not use for game rendering, CUDA systems, generic ML installs, or unrelated GPU advice."
-version: 2
-updated: "2026-08-17"
+version: 3
+updated: "2026-12-19"
 skill-governor-tier: auto
 skill-governor-risk: medium
 ---
@@ -14,7 +14,7 @@ Use for llama-server/llama-bench device flags, model placement, VRAM/KV sizing, 
 2. For a model intentionally split across both AMD cards, start from `--device Vulkan0,Vulkan1 -ts 1,2`. Prefer `--device Vulkan1` for a single-card run needing more than roughly 12 GB for weights plus KV.
 3. Budget measured weight, KV, graph, and runtime allocations together. Never use `--mlock` when the GGUF approaches/exceeds the 48 GB system RAM.
 4. For OOM work, change one bounded axis at a time: ubatch, context, KV precision, GPU layers, then host cache/spill. KV type changes require a restart.
-5. Prefer AutoTuner's control gateway on `127.0.0.1:1233` (which manages `llama-server` on port 1234) instead of launching competing manual servers. Treat two independent servers on distinct ports/cards as an opt-in concurrency option, not an automatic default.
+5. Prefer AutoTuner's control gateway on `127.0.0.1:1233` (AutoTuner v5.8.x managing `llama-server` on port 1234, with `/autotuner settings|set` for MoE/QSA/KV tuning, `/autotuner lora` for zero-reload LoRA hot-swap, and `managed_by: "manual"` stop protection) instead of launching competing manual servers. Treat two independent servers on distinct ports/cards as an opt-in concurrency option, not an automatic default.
 6. Benchmark the real model and compare observed throughput/VRAM rather than inferring performance from one log field.
 
 ## Pitfalls

@@ -27,14 +27,20 @@
  * every session start, so AutoTuner may be started after Pi. A model that this
  * Pi process loaded is unloaded again when Pi quits (not on /new, /resume,
  * /fork or /reload); AUTOTUNER_UNLOAD_ON_EXIT=0 keeps it running. The last
- * AutoTuner model started interactively is remembered in
- * `<PI_CODING_AGENT_DIR|~/.pi/agent>/autotuner-state.json`. Next fresh interactive
- * startup or `/new` first adopts any already-running (or currently loading)
- * AutoTuner model — including manually started GUI launches — when `ctx.hasUI`
- * and no explicit CLI `--model` flag or existing session history is present
- * (`AUTOTUNER_AUTO_SELECT_ACTIVE=0` disables this); otherwise the saved last
- * model is restored (lazy-loaded on first request) until the user switches back
- * to another provider (`AUTOTUNER_RESTORE_LAST_MODEL=0` disables this).
+ * interactively selected or chatted model across AutoTuner, subscription
+ * providers (Abos), and API providers is remembered in
+ * `<PI_CODING_AGENT_DIR|~/.pi/agent>/autotuner-state.json` (gitignored). On the
+ * next fresh interactive startup or `/new` (when `ctx.hasUI`, no explicit CLI
+ * `--model`/`--provider`/`--models` override, and no existing session message
+ * history is present), Pi restores the model that the last chat ended with:
+ * non-AutoTuner subscription/API choices are restored without being hijacked by
+ * a background AutoTuner server (`AUTOTUNER_AUTO_SELECT_ACTIVE=always` forces
+ * adopting any running AutoTuner server); AutoTuner choices adopt an already
+ * running/loading AutoTuner model when current/manual or lazily restore the
+ * saved `lastModelId` (falling back to the last subscription/API model if
+ * AutoTuner is closed without clearing `restoreOnStart`).
+ * `AUTOTUNER_RESTORE_LAST_MODEL=0` disables automatic restoration and
+ * `AUTOTUNER_AUTO_SELECT_ACTIVE=0` disables adopting running AutoTuner models.
  *
  * Token policy: AutoTuner advertises a fixed `max_tokens` (16384) that
  * reasoning and the answer would share. This provider ignores it and lets Pi
@@ -296,21 +302,37 @@ function restoreLastModelEnabled(env: NodeJS.ProcessEnv = process.env): boolean 
 	return envBool(env.AUTOTUNER_RESTORE_LAST_MODEL) !== false;
 }
 
-/** True unless AUTOTUNER_AUTO_SELECT_ACTIVE is set to 0/false/no/off. */
-function autoSelectActiveEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-	return envBool(env.AUTOTUNER_AUTO_SELECT_ACTIVE) !== false;
+/**
+ * Controls startup adoption of an already-running/loading AutoTuner model:
+ * - "smart" (default): adopt when last chat ended on AutoTuner (or no external
+ *   provider was recorded yet, or the saved external provider cannot be restored).
+ * - "always": always adopt a running AutoTuner server on fresh interactive startup.
+ * - "off": never auto-select a running AutoTuner model (`0`/`false`/`no`/`off`).
+ */
+function autoSelectActiveMode(env: NodeJS.ProcessEnv = process.env): "off" | "smart" | "always" {
+	const raw = env.AUTOTUNER_AUTO_SELECT_ACTIVE?.trim().toLowerCase();
+	if (raw === "always" || raw === "force") return "always";
+	if (envBool(raw) === false) return "off";
+	return "smart";
 }
 
 interface PersistedAutoTunerState {
 	schema: 1;
-	/** Last AutoTuner model ID successfully started interactively. */
-	lastModelId: string;
+	/** Last AutoTuner model ID selected or used interactively (for `/autotuner last` & `[zuletzt]`). */
+	lastModelId?: string;
 	/**
 	 * True when the last active model choice in Pi was an AutoTuner model,
 	 * so fresh interactive startups and `/new` restore it automatically.
 	 * Cleared when the user switches to a non-AutoTuner provider.
 	 */
 	restoreOnStart: boolean;
+	/** Provider ID of the model the last interactive chat selected or used (AutoTuner, subscription, or API). */
+	lastProvider?: string;
+	/** Model ID on `lastProvider` that the last interactive chat selected or used. */
+	lastSelectedModelId?: string;
+	/** Last non-AutoTuner (subscription/API) provider + model ID, used as fallback when AutoTuner is offline. */
+	lastExternalProvider?: string;
+	lastExternalModelId?: string;
 	updatedAt: number;
 }
 
@@ -319,17 +341,52 @@ function stateFilePath(env: NodeJS.ProcessEnv = process.env): string {
 	return join(agentDir, STATE_FILE);
 }
 
+function resolveStatePath(envOrPath: NodeJS.ProcessEnv | string = process.env): string {
+	return typeof envOrPath === "string" ? envOrPath : stateFilePath(envOrPath);
+}
+
+function nonEmptyTrimmed(value: unknown): string | undefined {
+	return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
 export function parsePersistedState(raw: string): PersistedAutoTunerState | undefined {
 	const record = parseSchema1Record(raw);
 	if (!record) return undefined;
-	if (typeof record.lastModelId !== "string" || !record.lastModelId.trim()) return undefined;
-	const restoreOnStart = typeof record.restoreOnStart === "boolean" ? record.restoreOnStart : true;
+	const lastModelId = nonEmptyTrimmed(record.lastModelId);
+	const rawLastProvider = nonEmptyTrimmed(record.lastProvider);
+	const rawLastSelectedModelId = nonEmptyTrimmed(record.lastSelectedModelId);
+	const lastProvider = rawLastProvider && rawLastSelectedModelId ? rawLastProvider : undefined;
+	const lastSelectedModelId = rawLastProvider && rawLastSelectedModelId ? rawLastSelectedModelId : undefined;
+	const rawExtProvider = nonEmptyTrimmed(record.lastExternalProvider);
+	const rawExtModelId = nonEmptyTrimmed(record.lastExternalModelId);
+	let lastExternalProvider = rawExtProvider && rawExtModelId ? rawExtProvider : undefined;
+	let lastExternalModelId = rawExtProvider && rawExtModelId ? rawExtModelId : undefined;
+	if (!lastExternalProvider && lastProvider && lastProvider !== PROVIDER_ID && lastSelectedModelId) {
+		lastExternalProvider = lastProvider;
+		lastExternalModelId = lastSelectedModelId;
+	}
+	if (!lastModelId && (!lastProvider || !lastSelectedModelId)) return undefined;
+	const restoreOnStart =
+		typeof record.restoreOnStart === "boolean"
+			? record.restoreOnStart
+			: lastProvider
+				? lastProvider === PROVIDER_ID
+				: true;
 	const updatedAt = typeof record.updatedAt === "number" && Number.isFinite(record.updatedAt) ? record.updatedAt : 0;
-	return { schema: 1, lastModelId: record.lastModelId.trim(), restoreOnStart, updatedAt };
+	return {
+		schema: 1,
+		...(lastModelId ? { lastModelId } : {}),
+		restoreOnStart,
+		...(lastProvider && lastSelectedModelId ? { lastProvider, lastSelectedModelId } : {}),
+		...(lastExternalProvider && lastExternalModelId ? { lastExternalProvider, lastExternalModelId } : {}),
+		updatedAt,
+	};
 }
 
-export async function readPersistedState(env: NodeJS.ProcessEnv = process.env): Promise<PersistedAutoTunerState | undefined> {
-	const path = stateFilePath(env);
+export async function readPersistedState(
+	envOrPath: NodeJS.ProcessEnv | string = process.env,
+): Promise<PersistedAutoTunerState | undefined> {
+	const path = resolveStatePath(envOrPath);
 	try {
 		const info = await stat(path);
 		if (!info.isFile() || info.size > MAX_STATE_BYTES) return undefined;
@@ -341,9 +398,9 @@ export async function readPersistedState(env: NodeJS.ProcessEnv = process.env): 
 
 async function writePersistedState(
 	next: PersistedAutoTunerState,
-	env: NodeJS.ProcessEnv = process.env,
+	envOrPath: NodeJS.ProcessEnv | string = process.env,
 ): Promise<void> {
-	const path = stateFilePath(env);
+	const path = resolveStatePath(envOrPath);
 	const payload = `${JSON.stringify(next, null, 2)}\n`;
 	try {
 		await mkdir(dirname(path), { recursive: true });
@@ -1472,6 +1529,8 @@ interface SwitchJob {
 
 interface GatewayState {
 	gateway: GatewayConfig;
+	/** Resolved state file path captured at extension startup so async writes stay isolated. */
+	statePath: string;
 	models: ProviderModelConfig[];
 	/** Last model AutoTuner confirmed as active through this extension. */
 	knownActive: string | undefined;
@@ -1479,9 +1538,22 @@ interface GatewayState {
 	activeManagedBy: "api" | "manual" | undefined;
 	/** Last AutoTuner model persisted across restarts. */
 	lastModelId: string | undefined;
-	/** Whether fresh startups and /new should restore lastModelId. */
+	/** Whether fresh startups and /new should restore an AutoTuner model. */
 	restoreOnStart: boolean;
-	/** Guard so startup restoration does not pre-warm llama-server eagerly. */
+	/** Last interactively selected/used provider across AutoTuner, subscriptions, and API. */
+	lastProvider: string | undefined;
+	/** Model ID on `lastProvider` that was last selected/used interactively. */
+	lastSelectedModelId: string | undefined;
+	/** Last non-AutoTuner (subscription/API) provider + model ID for offline AutoTuner fallback. */
+	lastExternalProvider: string | undefined;
+	lastExternalModelId: string | undefined;
+	/** Timestamp (ms) of the last persisted interactive model choice. */
+	updatedAt: number;
+	/** Deduplication key for persisted state writes so repeated turns avoid disk churn. */
+	persistedSignature: string | undefined;
+	/** Whether the current session was launched with explicit CLI `--model`/`--provider`/`--models`. */
+	hasCliModelOverride: boolean;
+	/** Guard so startup restoration does not pre-warm llama-server or clobber saved state. */
 	restoringStartupModel: boolean;
 	/** Launch snapshot of the active model when reported by AutoTuner ≥ 5.3.9 / 5.7.3. */
 	activeLaunch: GatewayLaunch | undefined;
@@ -1490,6 +1562,67 @@ interface GatewayState {
 	switching: SwitchJob | undefined;
 	lastError: string | undefined;
 	shuttingDown: boolean;
+}
+
+function buildPersistedSignature(state: Pick<
+	GatewayState,
+	"lastProvider" | "lastSelectedModelId" | "lastModelId" | "lastExternalProvider" | "lastExternalModelId" | "restoreOnStart"
+>): string | undefined {
+	if (!state.lastProvider || !state.lastSelectedModelId) return undefined;
+	return [
+		state.lastProvider,
+		state.lastSelectedModelId,
+		state.lastModelId ?? "",
+		state.lastExternalProvider ?? "",
+		state.lastExternalModelId ?? "",
+		state.restoreOnStart ? "1" : "0",
+	].join("\0");
+}
+
+function applyPersistedState(state: GatewayState, persisted: PersistedAutoTunerState): void {
+	state.lastModelId = persisted.lastModelId;
+	state.restoreOnStart = persisted.restoreOnStart;
+	state.lastProvider = persisted.lastProvider;
+	state.lastSelectedModelId = persisted.lastSelectedModelId;
+	state.lastExternalProvider = persisted.lastExternalProvider;
+	state.lastExternalModelId = persisted.lastExternalModelId;
+	state.updatedAt = persisted.updatedAt;
+	state.persistedSignature = buildPersistedSignature(state);
+}
+
+async function persistInteractiveModelChoice(state: GatewayState, provider: string, modelId: string): Promise<void> {
+	const cleanProvider = provider.trim();
+	const cleanModelId = modelId.trim();
+	if (!cleanProvider || !cleanModelId) return;
+	state.lastProvider = cleanProvider;
+	state.lastSelectedModelId = cleanModelId;
+	if (cleanProvider === PROVIDER_ID) {
+		state.lastModelId = cleanModelId;
+		state.restoreOnStart = true;
+	} else {
+		state.restoreOnStart = false;
+		state.lastExternalProvider = cleanProvider;
+		state.lastExternalModelId = cleanModelId;
+	}
+	const sig = buildPersistedSignature(state);
+	if (sig && state.persistedSignature === sig) return;
+	const now = Date.now();
+	state.updatedAt = now;
+	state.persistedSignature = sig;
+	await writePersistedState(
+		{
+			schema: 1,
+			...(state.lastModelId ? { lastModelId: state.lastModelId } : {}),
+			restoreOnStart: state.restoreOnStart,
+			lastProvider: state.lastProvider,
+			lastSelectedModelId: state.lastSelectedModelId,
+			...(state.lastExternalProvider && state.lastExternalModelId
+				? { lastExternalProvider: state.lastExternalProvider, lastExternalModelId: state.lastExternalModelId }
+				: {}),
+			updatedAt: now,
+		},
+		state.statePath,
+	);
 }
 
 function loadedByPi(): boolean {
@@ -1678,14 +1811,7 @@ function switchModel(
 			state.activeLoras = status.model?.lora_adapters ?? status.launch?.lora_adapters ?? undefined;
 			state.lastError = undefined;
 			if (ctx.hasUI) {
-				state.lastModelId = activeId;
-				state.restoreOnStart = true;
-				await writePersistedState({
-					schema: 1,
-					lastModelId: activeId,
-					restoreOnStart: true,
-					updatedAt: Date.now(),
-				});
+				await persistInteractiveModelChoice(state, PROVIDER_ID, activeId);
 			}
 			// A model that was already active before this request (started from
 			// AutoTuner's GUI or by another client) is not ours to unload on quit.
@@ -1748,25 +1874,29 @@ async function activateInPi(pi: ExtensionAPI, ctx: ExtensionCommandContext, mode
 	return pi.setModel(model);
 }
 
-async function restoreLastModel(
+async function restoreModelInPi(
 	pi: ExtensionAPI,
 	state: GatewayState,
 	ctx: ExtensionContext,
+	provider: string,
 	modelId: string,
 ): Promise<boolean> {
-	let model = ctx.modelRegistry.find(PROVIDER_ID, modelId);
-	if (!model && state.models.some((entry) => entry.id === modelId)) {
+	if (ctx.model?.provider === provider && ctx.model?.id === modelId) return true;
+	let model = ctx.modelRegistry.find(provider, modelId);
+	if (!model && (provider !== PROVIDER_ID || state.models.some((entry) => entry.id === modelId))) {
 		try {
-			await ctx.modelRegistry.refresh({ providers: [PROVIDER_ID], allowNetwork: false });
+			await ctx.modelRegistry.refresh({ providers: [provider], allowNetwork: false });
 		} catch {
 			// Best effort; fall through to the second lookup.
 		}
-		model = ctx.modelRegistry.find(PROVIDER_ID, modelId);
+		model = ctx.modelRegistry.find(provider, modelId);
 	}
 	if (!model) return false;
 	state.restoringStartupModel = true;
 	try {
 		return await pi.setModel(model);
+	} catch {
+		return false;
 	} finally {
 		state.restoringStartupModel = false;
 	}
@@ -2080,7 +2210,7 @@ async function dispatchAutotunerSubcommand(
 			}
 		},
 		last: async () => {
-			const targetId = state.lastModelId ?? (await readPersistedState())?.lastModelId;
+			const targetId = state.lastModelId ?? (await readPersistedState(state.statePath))?.lastModelId;
 			if (!targetId) {
 				ctx.ui.notify("AutoTuner: Noch kein zuletzt gestartetes Modell gespeichert.", "warning");
 				return;
@@ -2110,14 +2240,23 @@ async function dispatchAutotunerSubcommand(
 }
 
 export default async function (pi: ExtensionAPI) {
-	const persistedOnLoad = await readPersistedState();
+	const statePath = stateFilePath();
+	const persistedOnLoad = await readPersistedState(statePath);
 	const state: GatewayState = {
 		gateway: { root: `http://127.0.0.1:${DEFAULT_PORT}`, token: "", enabled: undefined, source: "default" },
+		statePath,
 		models: [],
 		knownActive: undefined,
 		activeManagedBy: undefined,
-		lastModelId: persistedOnLoad?.lastModelId,
-		restoreOnStart: persistedOnLoad?.restoreOnStart ?? false,
+		lastModelId: undefined,
+		restoreOnStart: false,
+		lastProvider: undefined,
+		lastSelectedModelId: undefined,
+		lastExternalProvider: undefined,
+		lastExternalModelId: undefined,
+		updatedAt: 0,
+		persistedSignature: undefined,
+		hasCliModelOverride: false,
 		restoringStartupModel: false,
 		activeLaunch: undefined,
 		activeLoras: undefined,
@@ -2125,6 +2264,7 @@ export default async function (pi: ExtensionAPI) {
 		lastError: undefined,
 		shuttingDown: false,
 	};
+	if (persistedOnLoad) applyPersistedState(state, persistedOnLoad);
 
 	// Startup registration must not block Pi when AutoTuner is closed: connection
 	// refusal returns instantly and discovery is capped at DISCOVERY_TIMEOUT_MS.
@@ -2132,11 +2272,10 @@ export default async function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (event, ctx) => {
 		if (state.shuttingDown) return;
-		const persisted = await readPersistedState();
-		if (persisted) {
-			state.lastModelId = persisted.lastModelId;
-			state.restoreOnStart = persisted.restoreOnStart;
-		}
+		const reason = event?.reason;
+		state.hasCliModelOverride = reason === "startup" ? hasExplicitCliModelOverride() : false;
+		const persisted = await readPersistedState(state.statePath);
+		if (persisted) applyPersistedState(state, persisted);
 		if (!isConfigured(state.gateway) || state.models.length === 0) {
 			// AutoTuner may have been started or its API enabled after Pi loaded.
 			await connect(pi, state);
@@ -2156,41 +2295,80 @@ export default async function (pi: ExtensionAPI) {
 			await connect(pi, state);
 			syncActiveFromStatus(state, liveStatus, ctx);
 		}
-		const reason = event?.reason;
-		const canAutoSelect =
+		const canRestoreSessionModel =
 			ctx.hasUI &&
 			(reason === "startup" || reason === "new") &&
-			!(reason === "startup" && hasExplicitCliModelOverride()) &&
-			!hasExistingSessionHistory(ctx) &&
-			isConfigured(state.gateway) &&
-			state.models.length > 0;
-		if (canAutoSelect && autoSelectActiveEnabled() && liveModelId) {
-			const alreadySelected = ctx.model?.provider === PROVIDER_ID && ctx.model.id === liveModelId;
-			const adopted = alreadySelected || (await restoreLastModel(pi, state, ctx, liveModelId));
-			if (adopted) {
-				const label = modelName(state, liveModelId);
-				const manualHint = liveStatus?.managed_by === "manual" ? " · manuell gestartet" : "";
-				const msg =
-					liveStatus?.status === "loading"
-						? `⏳ AutoTuner lädt bereits ${label}${manualHint} — aktiv ausgewählt.`
-						: `● AutoTuner: laufendes Modell erkannt (${label}${manualHint}).`;
-				notifySafe(ctx, msg, "info");
+			!state.hasCliModelOverride &&
+			!hasExistingSessionHistory(ctx);
+		const canUseAutotuner = isConfigured(state.gateway) && state.models.length > 0;
+		const autoMode = autoSelectActiveMode();
+		const adoptLiveAutotuner = async (): Promise<boolean> => {
+			if (!canUseAutotuner || !liveModelId) return false;
+			const adopted = await restoreModelInPi(pi, state, ctx, PROVIDER_ID, liveModelId);
+			if (!adopted) return false;
+			const label = modelName(state, liveModelId);
+			const manualHint = liveStatus?.managed_by === "manual" ? " · manuell gestartet" : "";
+			const msg =
+				liveStatus?.status === "loading"
+					? `⏳ AutoTuner lädt bereits ${label}${manualHint} — aktiv ausgewählt.`
+					: `● AutoTuner: laufendes Modell erkannt (${label}${manualHint}).`;
+			notifySafe(ctx, msg, "info");
+			return true;
+		};
+
+		if (canRestoreSessionModel) {
+			if (autoMode === "always" && (await adoptLiveAutotuner())) return;
+
+			if (
+				restoreLastModelEnabled() &&
+				!state.restoreOnStart &&
+				state.lastProvider &&
+				state.lastProvider !== PROVIDER_ID &&
+				state.lastSelectedModelId
+			) {
+				if (await restoreModelInPi(pi, state, ctx, state.lastProvider, state.lastSelectedModelId)) {
+					return;
+				}
+				// Saved subscription/API provider is currently unavailable (e.g. logged out);
+				// fall back to a running AutoTuner model if available.
+				if (autoMode !== "off" && (await adoptLiveAutotuner())) return;
+			} else if (state.restoreOnStart || state.lastProvider === PROVIDER_ID) {
+				if (canUseAutotuner) {
+					if (autoMode !== "off" && liveModelId) {
+						const liveStartedMs =
+							typeof liveStatus?.active_since === "number" ? liveStatus.active_since * 1000 : undefined;
+						const adoptLive =
+							!state.lastModelId ||
+							liveModelId === state.lastModelId ||
+							liveStatus?.status === "loading" ||
+							liveStatus?.managed_by === "manual" ||
+							(liveStartedMs !== undefined && liveStartedMs >= state.updatedAt);
+						if (adoptLive && (await adoptLiveAutotuner())) return;
+					}
+					if (restoreLastModelEnabled() && state.lastModelId) {
+						const already = ctx.model?.provider === PROVIDER_ID && ctx.model.id === state.lastModelId;
+						if (await restoreModelInPi(pi, state, ctx, PROVIDER_ID, state.lastModelId)) {
+							if (!already) {
+								notifySafe(
+									ctx,
+									`AutoTuner: letztes Modell wiederhergestellt (${modelName(state, state.lastModelId)}).`,
+									"info",
+								);
+							}
+							return;
+						}
+					}
+				} else if (restoreLastModelEnabled() && state.lastExternalProvider && state.lastExternalModelId) {
+					// AutoTuner is currently closed/unreachable: fall back to the last subscription/API
+					// model without clearing `restoreOnStart: true` for future AutoTuner sessions.
+					await restoreModelInPi(pi, state, ctx, state.lastExternalProvider, state.lastExternalModelId);
+					return;
+				}
+			} else if (!state.lastProvider && autoMode !== "off" && (await adoptLiveAutotuner())) {
 				return;
 			}
 		}
-		const shouldRestore =
-			canAutoSelect &&
-			restoreLastModelEnabled() &&
-			state.restoreOnStart &&
-			!!state.lastModelId &&
-			ctx.model?.provider !== PROVIDER_ID;
-		if (shouldRestore && state.lastModelId) {
-			const restored = await restoreLastModel(pi, state, ctx, state.lastModelId);
-			if (restored) {
-				notifySafe(ctx, `AutoTuner: letztes Modell wiederhergestellt (${modelName(state, state.lastModelId)}).`, "info");
-				return;
-			}
-		}
+
 		if (ctx.model?.provider !== PROVIDER_ID || !ctx.hasUI) return;
 		if (!isConfigured(state.gateway)) {
 			notifySafe(ctx, setupHint(state.gateway), "warning");
@@ -2200,19 +2378,11 @@ export default async function (pi: ExtensionAPI) {
 	});
 
 	pi.on("model_select", async (event, ctx) => {
-		if (event.model.provider !== PROVIDER_ID) {
-			if (ctx.hasUI && event.source !== "restore" && state.restoreOnStart && state.lastModelId) {
-				state.restoreOnStart = false;
-				await writePersistedState({
-					schema: 1,
-					lastModelId: state.lastModelId,
-					restoreOnStart: false,
-					updatedAt: Date.now(),
-				});
-			}
-			return;
-		}
 		if (state.restoringStartupModel) return;
+		if (ctx.hasUI && event.source !== "restore") {
+			await persistInteractiveModelChoice(state, event.model.provider, event.model.id);
+		}
+		if (event.model.provider !== PROVIDER_ID) return;
 		if (!isConfigured(state.gateway)) {
 			notifySafe(ctx, setupHint(state.gateway), "warning");
 			return;
@@ -2221,6 +2391,13 @@ export default async function (pi: ExtensionAPI) {
 		// start merely because a session was reopened. The first request handles it.
 		if (event.source === "restore") return;
 		switchModel(state, ctx, event.model.id).catch(() => undefined);
+	});
+
+	pi.on("before_agent_start", async (event, ctx) => {
+		if (ctx.hasUI && event.messageType !== "custom" && !state.hasCliModelOverride && ctx.model?.provider && ctx.model?.id) {
+			await persistInteractiveModelChoice(state, ctx.model.provider, ctx.model.id);
+		}
+		return undefined;
 	});
 
 	pi.on("before_provider_request", async (event, ctx) => {

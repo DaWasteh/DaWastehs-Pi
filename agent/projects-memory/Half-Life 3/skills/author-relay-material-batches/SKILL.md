@@ -14,7 +14,7 @@ Use for procedural relay/ruin asset improvements, not as an AAA acceptance short
 1. Capture the existing stable relay-close or relay-overview camera before changing source. Preserve normal-route and release-preview distinctions.
 2. Build per-material SurfaceTools using immutable MachinedPrimitives rounded meshes and exact convex collision. Preserve catalog identity and verify envelope, standing route and factory ray parity.
 3. Generate original local PBR maps with the existing Pillow environment, deterministic RNG and a hash/license manifest. Check ORM channels, normal unit error and byte-identical regeneration.
-4. Run isolated headless editor import before runtime preload/capture of newly generated textures. A capture marker and exit0 with missing-preload errors are invalid.
+4. Run isolated headless editor import before runtime preload/capture of newly generated textures. A capture marker and exit 0 with missing-preload errors are invalid.
 5. View actual native-resolution output; iterate on overly contrasty or overly smooth material response without changing global light or graphics quality to conceal it.
 6. Run smoke_relay_art, smoke_signal_ring_art, smoke_relay_approach, full factory parity, normal input route, native/fallback suites, package audit and actual isolated release GPU preview before a source-only commit.
 

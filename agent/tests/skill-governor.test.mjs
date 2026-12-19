@@ -4,7 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { auditSkillText, parseFrontmatterField, rankSkills } from "../extensions/skill-governor/policy.ts";
+import { auditSkillText, parseFrontmatterField, positiveDescriptionText, rankSkills } from "../extensions/skill-governor/policy.ts";
 
 function skillText(name, description, extra = "") {
   return `---\nname: "${name}"\ndescription: "${description}"\nskill-governor-tier: auto\nskill-governor-risk: low\n---\n## When to Use\nUse only for a matching task; do not use elsewhere. Explicit task requirements override these defaults.\n\n## Verification\n1. Run one focused check.\n${extra}`;
@@ -235,4 +235,37 @@ test("compact local prompt includes Pi 1.9.1 <model> identity within the 900-byt
     }, local);
     assert.equal((explicitResult.systemPrompt.match(/<model>/g) ?? []).length, 1);
   } finally { restore(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("negative-trigger exclusion clauses do not cause false-positive skill routing (Skill++, 2026)", () => {
+  assert.equal(
+    positiveDescriptionText("Design 2D pixel engines. Do not use for ordinary DOM UI or turn-based logic."),
+    "Design 2D pixel engines",
+  );
+  const catalog = [
+    createSkill(
+      "2d-pixel-engine-golden-rules",
+      "Design deterministic 2D pixel-engine loops, cameras, and sprites. Use for real-time 2D engine work; do not use for ordinary DOM UI, turn-based logic, or unrelated rendering stacks.",
+    ),
+    createSkill(
+      "llama-cpp-vulkan-build",
+      "Build llama.cpp on Pandaking Windows with Vulkan and VS 2026. Do not use for inference tuning, Linux ROCm, or unrelated CMake projects.",
+    ),
+  ];
+  assert.deepEqual(rankSkills("Fix our ordinary DOM UI turn-based board", catalog, 2, 3), []);
+  assert.deepEqual(rankSkills("Configure CMake Linux ROCm project", catalog, 2, 3), []);
+  assert.equal(rankSkills("Fix deterministic sprite camera loop", catalog, 2, 3)[0]?.skill.name, "2d-pixel-engine-golden-rules");
+});
+
+test("query-residual submodular diversity reranking prefers complementary skills over redundant siblings (BPS/DSR, 2026)", () => {
+  const catalog = [
+    createSkill("comfyui-rdna4-alpha", "Update ComfyUI RDNA4 workflow graphs and nodes. Do not use elsewhere."),
+    createSkill("comfyui-rdna4-beta", "Validate ComfyUI RDNA4 workflow exports and nodes. Do not use elsewhere."),
+    createSkill("comfyui-rdna4-gamma", "Consolidate ComfyUI RDNA4 workflow presets. Do not use elsewhere."),
+    createSkill("powershell-windows-scripting", "Write PowerShell launcher scripts with safe exit handling. Do not use for POSIX."),
+  ];
+  const ranked = rankSkills("Update ComfyUI RDNA4 workflow and PowerShell launcher", catalog, 2, 3);
+  assert.equal(ranked.length, 3);
+  assert.equal(ranked[0].skill.name, "comfyui-rdna4-alpha");
+  assert.equal(ranked[1].skill.name, "powershell-windows-scripting", "complementary skill covering uncovered prompt terms should beat redundant ComfyUI siblings");
 });

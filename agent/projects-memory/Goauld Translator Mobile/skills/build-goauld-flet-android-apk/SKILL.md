@@ -1,8 +1,8 @@
 ---
 name: build-goauld-flet-android-apk
-description: "Build and debug the Goauld Translator Mobile Flet Android APK on Linux or Windows. Use for APK packaging, blue-screen/startup issues, Flet cache problems, Gradle locks, phone-vs-emulator architecture mismatches, or release handoff. Manual-only; do not use for unrelated work."
-version: 2
-updated: "2026-08-17"
+description: "Build and debug the Goauld Translator Mobile Flet Android APK (packaging, startup/blue-screen, Flet cache, Gradle locks, phone/emulator ABI, release handoff). Manual-only; do not use for unrelated work."
+version: 3
+updated: "2026-12-19"
 skill-governor-tier: manual
 skill-governor-risk: high
 disable-model-invocation: true

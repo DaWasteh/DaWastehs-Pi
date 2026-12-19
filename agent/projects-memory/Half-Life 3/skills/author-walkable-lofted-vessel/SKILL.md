@@ -18,7 +18,7 @@ Use for large procedural or optional-native static structures such as PolarVesse
 5. Sample native hull widths at a plane below the lowest sheer, or use full cross-section reconstruction. Add broad floor-support rays across the native/procedural transition; a narrow access promenade can mask a missing main floor in route tests.
 6. Fit imported props uniformly using transformed bounds/lowest points. Preserve native materials and create exact collision; inspect visible front direction from textured-face normals instead of assuming every prop has the same facing axis.
 7. Write deterministic marker/array, render/collision parity, outward-ray, indexed-detail, slope/light/triangle/surface and real r0.38/h1.78 CharacterBody continuous-route smoke checks. Verify every spawn's support and capsule clearance.
-8. Develop complete global-class candidates in a separately cached project. Inspect all logs for diagnostics even when success markers or exit0 appear. Install only complete validated owned files in a coordinated window.
+8. Develop complete global-class candidates in a separately cached project. Inspect all logs for diagnostics even when success markers or exit 0 appear. Install only complete validated owned files in a coordinated window.
 9. Coordinate R9700 ownership, inspect every final native/fallback PNG, and hash the captured source. For optical handoffs capture the actual game before/after with identical camera specifications and source/config boundaries, then release the GPU.
 
 ## Pitfalls

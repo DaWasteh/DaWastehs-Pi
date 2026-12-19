@@ -2,8 +2,8 @@
 name: "pi-windows-intercom-update-lock"
 created: "2026-07-30"
 description: "Repair Pi package updates blocked by pi-intercom EBUSY locks on Windows. Manual-only; do not use for unrelated work."
-version: 2
-updated: "2026-08-17"
+version: 3
+updated: "2026-12-19"
 skill-governor-tier: manual
 skill-governor-risk: high
 disable-model-invocation: true
@@ -20,7 +20,7 @@ Use when /update or pi update --extensions fails on Windows with EBUSY renaming 
 3. Validate agent/intercom/broker.pid against a pi-intercom broker command line, then terminate the Windows parent/descendant process tree with taskkill /T /F while the respawn lock is held.
 4. Run pi/npm through tree-aware cancellation so lock loss or timeout cannot leave descendant package-mutating processes alive.
 5. Keep the lock through post-update package patches, reapply pi-intercom's runtime-cwd patch, verify nonce ownership, close the descriptor, then remove only the owned lock.
-6. Validate with cd agent && npx tsc -p tsconfig.json, git diff --check, and an end-to-end extensions update with a live intercom broker.
+6. Validate with `npm --prefix agent run typecheck`, `git diff --check`, and an end-to-end extensions update with a live intercom broker.
 
 ## Pitfalls
 - Changing only the broker cwd is insufficient: the live tsx loader still locks pi-intercom on Windows.
