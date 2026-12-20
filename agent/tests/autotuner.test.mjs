@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { rmSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -147,6 +147,24 @@ async function startFakeGateway(options = {}) {
 					state.active = model.id;
 					state.activeSince = Date.now() / 1000;
 					state.loading = null;
+					if (Array.isArray(body.settings?.lora_adapters)) {
+						state.loras = body.settings.lora_adapters.map((entry, idx) => {
+							const rawPath = String(entry.path ?? "");
+							const parts = rawPath.split(/[\\/]/);
+							const filename = parts[parts.length - 1] || rawPath;
+							const scale = Number(entry.scale ?? 1);
+							const enabled = entry.enabled !== false;
+							const effScale = enabled ? scale : 0;
+							return {
+								id: idx,
+								path: rawPath,
+								filename,
+								name: filename.replace(/\.gguf$/i, ""),
+								scale: effScale,
+								active: Math.abs(effScale) > 1e-9,
+							};
+						});
+					}
 					send(res, 200, status());
 				}, state.switchDelayMs);
 				return;
@@ -292,7 +310,7 @@ async function withEnv(values, run) {
 	}
 }
 
-const ENV_KEYS = ["AUTOTUNER_API_URL", "AUTOTUNER_API_KEY", "AUTOTUNER_CONTROL_API_KEY", "AUTOTUNER_CONTROL_API_PORT", "AUTOTUNER_CONTROL_API_ENABLED", "AUTOTUNER_DATA_DIR", "AUTOTUNER_RESTORE_LAST_MODEL", "AUTOTUNER_AUTO_SELECT_ACTIVE", "PI_CODING_AGENT_DIR"];
+const ENV_KEYS = ["AUTOTUNER_API_URL", "AUTOTUNER_API_KEY", "AUTOTUNER_CONTROL_API_KEY", "AUTOTUNER_CONTROL_API_PORT", "AUTOTUNER_CONTROL_API_ENABLED", "AUTOTUNER_DATA_DIR", "AUTOTUNER_RESTORE_LAST_MODEL", "AUTOTUNER_AUTO_SELECT_ACTIVE", "AUTOTUNER_LORA_PROMPT", "PI_CODING_AGENT_DIR"];
 // Every test isolates both the AutoTuner data directory and Pi's agent dir so
 // the developer's real ~/.autotuner and ~/.pi/agent/autotuner-state.json never
 // influence (or get modified by) tests.
@@ -1412,6 +1430,541 @@ test("unified last-model memory persists and restores subscription (Abo), API, a
 		});
 	} finally {
 		await gateway.close().catch(() => undefined);
+		await rm(agentDir, { recursive: true, force: true });
+	}
+});
+
+
+/** Builds a minimal valid binary GGUF v3 file with the given string/float KV metadata. */
+function buildFakeGguf(kvs, nTensors = 64) {
+	const chunks = [];
+	const pushU32 = (v) => {
+		const b = Buffer.alloc(4);
+		b.writeUInt32LE(v, 0);
+		chunks.push(b);
+	};
+	const pushU64 = (v) => {
+		const b = Buffer.alloc(8);
+		b.writeBigUInt64LE(BigInt(v), 0);
+		chunks.push(b);
+	};
+	const pushStr = (s) => {
+		const utf = Buffer.from(s, "utf8");
+		pushU64(utf.length);
+		chunks.push(utf);
+	};
+	chunks.push(Buffer.from("GGUF", "ascii"));
+	pushU32(3);
+	pushU64(nTensors);
+	pushU64(kvs.length);
+	for (const { key, type, value } of kvs) {
+		pushStr(key);
+		if (type === "string") {
+			pushU32(8);
+			pushStr(value);
+		} else if (type === "f32") {
+			pushU32(6);
+			const b = Buffer.alloc(4);
+			b.writeFloatLE(value, 0);
+			chunks.push(b);
+		}
+	}
+	return Buffer.concat(chunks);
+}
+
+test("interactive 2nd LoRA menu skips models without LoRAs, remembers per-model LoRAs at index 0, and preserves memory on one-off no-LoRA launches", async () => {
+	const museLora = {
+		path: "I:\\models\\Meta Superintelligence Labs\\loras\\Muse-Glimmer-1.5-30B-Pi-Agent-v4-LoRA-F16.gguf",
+		filename: "Muse-Glimmer-1.5-30B-Pi-Agent-v4-LoRA-F16.gguf",
+		name: "Muse-Glimmer-1.5-30B-Pi-Agent-v4-LoRA-F16",
+		architecture: "muse-glimmer",
+		alpha: 32,
+		rank: 32,
+		size_bytes: 209_641_216,
+	};
+	const gateway = await startFakeGateway({
+		models: [
+			{
+				id: "muse-30b",
+				name: "Muse-Glimmer-1.5-30B",
+				context_window: 131072,
+				max_tokens: 16384,
+				reasoning: true,
+				input: ["text"],
+				path: "I:\\models\\Meta Superintelligence Labs\\Muse-Glimmer-1.5-30B.gguf",
+				runnable: true,
+				unavailable_reason: "",
+				architecture: "muse-glimmer",
+				available_loras: [museLora],
+				lora_count: 1,
+			},
+			{
+				id: "gemma-4-31b",
+				name: "Gemma 4 31B",
+				context_window: 131072,
+				max_tokens: 16384,
+				reasoning: false,
+				input: ["text", "image"],
+				path: "I:\\models\\Google\\gemma-4-31b.gguf",
+				runnable: true,
+				unavailable_reason: "",
+				available_loras: [],
+				lora_count: 0,
+			},
+		],
+	});
+	const agentDir = await mkdtemp(join(tmpdir(), "autotuner-ext-lora-menu-"));
+	try {
+		const module = await import("../extensions/autotuner.ts");
+		const env = { ...cleanEnv, AUTOTUNER_API_URL: gateway.root, AUTOTUNER_API_KEY: TOKEN, PI_CODING_AGENT_DIR: agentDir };
+		const muse = { provider: "autotuner", id: "muse-30b", name: "Muse-Glimmer-1.5-30B" };
+		const gemma = { provider: "autotuner", id: "gemma-4-31b", name: "Gemma 4 31B" };
+
+		await withEnv(env, async () => {
+			const piRun = fakePi();
+			await module.default(piRun.api);
+			const cmd = piRun.commands.get("autotuner");
+			const { ctx, registry } = fakeContext();
+			registry.set("autotuner/muse-30b", muse);
+			registry.set("autotuner/gemma-4-31b", gemma);
+
+			// 1. Model with 0 available LoRAs skips the 2nd menu completely (only 1 select call).
+			const prompts = [];
+			ctx.ui.select = async (title, choices) => {
+				prompts.push({ title, choices });
+				return choices.find((c) => c.includes("Gemma 4 31B"));
+			};
+			await cmd.handler("", ctx);
+			assert.equal(prompts.length, 1);
+			assert.equal(gateway.state.active, "gemma-4-31b");
+
+			// 2. First launch of a model with 1 LoRA opens the 2nd menu and lets user enable the Pi LoRA.
+			prompts.length = 0;
+			ctx.ui.select = async (title, choices) => {
+				prompts.push({ title, choices });
+				if (prompts.length === 1) return choices.find((c) => c.includes("Muse-Glimmer-1.5-30B"));
+				return choices[1]; // "● Mit LoRA starten: ..."
+			};
+			await cmd.handler("", ctx);
+			assert.equal(prompts.length, 2);
+			assert.match(prompts[1].title, /LoRAs für Muse-Glimmer-1\.5-30B wählen/);
+			assert.equal(prompts[1].choices[0], "○ Ohne LoRAs starten");
+			assert.match(prompts[1].choices[1], /^● Mit LoRA starten: Muse-Glimmer-1\.5-30B-Pi-Agent-v4-LoRA-F16\.gguf \(Pi, r32, 200 MB\)$/);
+			const firstMuseSwitch = gateway.calls.findLast((c) => c.path === "/api/v1/switch");
+			assert.deepEqual(firstMuseSwitch.body.settings, {
+				lora_adapters: [{ path: museLora.path, scale: 1, enabled: true }],
+				lora_init_without_apply: false,
+			});
+
+			// Persisted state remembers Muse's Pi LoRA.
+			const savedAfterFirst = await module.readPersistedState();
+			assert.deepEqual(savedAfterFirst?.modelLoras?.["muse-30b"], [
+				{ filename: museLora.filename, path: museLora.path, scale: 1 },
+			]);
+
+			// 3. Re-launching Muse (via /autotuner last) MUST NOT skip the 2nd menu and puts "★ Letzte LoRA verwenden" at index 0.
+			gateway.state.active = null;
+			gateway.state.loras = [];
+			prompts.length = 0;
+			ctx.ui.select = async (title, choices) => {
+				prompts.push({ title, choices });
+				return choices[0]; // single Enter accepts auto-selected top option
+			};
+			await cmd.handler("last", ctx);
+			assert.equal(prompts.length, 1);
+			assert.equal(prompts[0].choices[0], `★ Letzte LoRA verwenden: ${museLora.filename}`);
+			assert.equal(prompts[0].choices[1], "○ Ohne LoRAs starten");
+			const reuseSwitch = gateway.calls.findLast((c) => c.path === "/api/v1/switch");
+			assert.deepEqual(reuseSwitch.body.settings.lora_adapters, [{ path: museLora.path, scale: 1, enabled: true }]);
+
+			// 4. One-off "○ Ohne LoRAs starten" disables LoRAs for that run while preserving remembered modelLoras.
+			gateway.state.active = null;
+			gateway.state.loras = [];
+			prompts.length = 0;
+			ctx.ui.select = async (title, choices) => {
+				prompts.push({ title, choices });
+				return choices[1]; // "○ Ohne LoRAs starten"
+			};
+			await cmd.handler("last", ctx);
+			const noLoraSwitch = gateway.calls.findLast((c) => c.path === "/api/v1/switch");
+			assert.deepEqual(noLoraSwitch.body.settings, { lora_adapters: [], lora_init_without_apply: false });
+			const savedAfterNoLora = await module.readPersistedState();
+			assert.deepEqual(savedAfterNoLora?.modelLoras?.["muse-30b"], [
+				{ filename: museLora.filename, path: museLora.path, scale: 1 },
+			]);
+
+			// 5. AUTOTUNER_LORA_PROMPT=0 disables the 2nd menu cleanly.
+			gateway.state.active = null;
+			prompts.length = 0;
+			ctx.ui.select = async () => {
+				throw new Error("2nd menu must not appear when AUTOTUNER_LORA_PROMPT=0");
+			};
+			await withEnv({ AUTOTUNER_LORA_PROMPT: "0" }, () => cmd.handler("last", ctx));
+			assert.equal(gateway.state.active, "muse-30b");
+		});
+	} finally {
+		await gateway.close();
+		await rm(agentDir, { recursive: true, force: true });
+	}
+});
+
+test("multi-LoRA menu supports selecting multiple LoRAs, editing saved stacks, syncing live scales, and lora forget", async () => {
+	const loras = [
+		{ path: "I:\\models\\Alibaba\\Qwen4\\loras\\Qwen4-35B-A3B-Pi-Agent-v5-LoRA-F16.gguf", filename: "Qwen4-35B-A3B-Pi-Agent-v5-LoRA-F16.gguf", size_bytes: 27_131_520 },
+		{ path: "I:\\models\\Alibaba\\Qwen4\\loras\\Qwen4-35B-A3B-Pi-Hermes-Concise-LoRA-f16.gguf", filename: "Qwen4-35B-A3B-Pi-Hermes-Concise-LoRA-f16.gguf", size_bytes: 100_301_984 },
+		{ path: "I:\\models\\Alibaba\\Qwen4\\loras\\Qwen4-35B-A3B-pi-adapted-lora-F16.gguf", filename: "Qwen4-35B-A3B-pi-adapted-lora-F16.gguf", size_bytes: 13_768_288 },
+	];
+	const gateway = await startFakeGateway({
+		models: [
+			{
+				id: "qwen4-35b",
+				name: "Qwen4-35B-A3B",
+				context_window: 262144,
+				max_tokens: 16384,
+				reasoning: true,
+				input: ["text"],
+				path: "I:\\models\\Alibaba\\Qwen4\\Qwen4-35B-A3B.gguf",
+				runnable: true,
+				unavailable_reason: "",
+				available_loras: loras,
+				lora_count: loras.length,
+			},
+		],
+	});
+	const agentDir = await mkdtemp(join(tmpdir(), "autotuner-ext-multi-lora-"));
+	try {
+		const module = await import("../extensions/autotuner.ts");
+		const env = { ...cleanEnv, AUTOTUNER_API_URL: gateway.root, AUTOTUNER_API_KEY: TOKEN, PI_CODING_AGENT_DIR: agentDir };
+		const qwen4 = { provider: "autotuner", id: "qwen4-35b", name: "Qwen4-35B-A3B" };
+
+		await withEnv(env, async () => {
+			const piRun = fakePi();
+			await module.default(piRun.api);
+			const cmd = piRun.commands.get("autotuner");
+			const { ctx, notifications, registry } = fakeContext();
+			registry.set("autotuner/qwen4-35b", qwen4);
+
+			// 1. Toggle 2 LoRAs on, then start from choices[0] ("▶ Mit 2 LoRAs starten: ...").
+			let step = 0;
+			let startChoice = "";
+			ctx.ui.select = async (_title, choices) => {
+				step++;
+				if (step === 1) return choices.find((c) => c.startsWith("☐ Qwen4-35B-A3B-Pi-Agent-v5"));
+				if (step === 2) return choices.find((c) => c.startsWith("☐ Qwen4-35B-A3B-Pi-Hermes-Concise"));
+				startChoice = choices[0];
+				return choices[0];
+			};
+			await cmd.handler("switch qwen4-35b", ctx);
+			assert.match(startChoice, /^▶ Mit 2 LoRAs starten: Qwen4-35B-A3B-Pi-Agent-v5-LoRA-F16\.gguf, Qwen4-35B-A3B-Pi-Hermes-Concise-LoRA-f16\.gguf$/);
+			const sw1 = gateway.calls.findLast((c) => c.path === "/api/v1/switch");
+			assert.equal(sw1.body.settings.lora_adapters.length, 2);
+
+			// 2. Live scale adjustment updates remembered modelLoras scale for future launches.
+			await cmd.handler("lora scale Pi-Agent-v5 0.75", ctx);
+			const savedScaled = await module.readPersistedState();
+			assert.deepEqual(savedScaled?.modelLoras?.["qwen4-35b"], [
+				{ filename: loras[0].filename, path: loras[0].path, scale: 0.75 },
+				{ filename: loras[1].filename, path: loras[1].path, scale: 1 },
+			]);
+
+			// 3. Re-launching offers "★ Letzte LoRAs verwenden" at index 0 with @0.75 and "✎ Letzte Auswahl anpassen (2 vorselektieren)".
+			gateway.state.active = null;
+			gateway.state.loras = [];
+			const seenMenus = [];
+			step = 0;
+			ctx.ui.select = async (_title, choices) => {
+				seenMenus.push(choices);
+				step++;
+				if (step === 1) return choices[2]; // "✎ Letzte Auswahl anpassen (2 vorselektieren)"
+				if (step === 2) return choices.find((c) => c.startsWith("☑ Qwen4-35B-A3B-Pi-Hermes-Concise")); // uncheck 2nd LoRA
+				return choices[0]; // "▶ Mit 1 LoRA starten: ..."
+			};
+			await cmd.handler("switch qwen4-35b", ctx);
+			assert.equal(
+				seenMenus[0][0],
+				`★ Letzte LoRAs verwenden: ${loras[0].filename}@0.75, ${loras[1].filename}`,
+			);
+			assert.equal(seenMenus[0][1], "○ Ohne LoRAs starten");
+			assert.equal(seenMenus[0][2], "✎ Letzte Auswahl anpassen (2 vorselektieren)");
+			assert.ok(seenMenus[1].some((c) => c.startsWith("☑ Qwen4-35B-A3B-Pi-Agent-v5") && c.includes("@0.75")));
+			assert.match(seenMenus[2][0], /^▶ Mit 1 LoRA starten: Qwen4-35B-A3B-Pi-Agent-v5-LoRA-F16\.gguf@0\.75$/);
+
+			// 4. Next launch uses singular "★ Letzte LoRA verwenden:" at index 0.
+			gateway.state.active = null;
+			let singularTop = "";
+			ctx.ui.select = async (_title, choices) => {
+				singularTop = choices[0];
+				return undefined; // cancel
+			};
+			await cmd.handler("switch qwen4-35b", ctx);
+			assert.equal(singularTop, `★ Letzte LoRA verwenden: ${loras[0].filename}@0.75`);
+
+			// 5. /autotuner lora forget clears remembered LoRAs and tab completion suggests model IDs.
+			const comps = cmd.getArgumentCompletions("lora forget qw");
+			assert.deepEqual(comps?.map((c) => c.value), ["lora forget qwen4-35b"]);
+			await cmd.handler("lora forget qwen4-35b", ctx);
+			assert.match(notifications.at(-1).message, /Gemerkte Start-LoRAs.*gelöscht/);
+			const afterForget = await module.readPersistedState();
+			assert.equal(afterForget?.modelLoras?.["qwen4-35b"], undefined);
+		});
+	} finally {
+		await gateway.close();
+		await rm(agentDir, { recursive: true, force: true });
+	}
+});
+
+test("/model (model_select) opens 2nd LoRA menu, reverts cleanly on Esc, and switchAndActivateModel never double-prompts", async () => {
+	const lora = {
+		path: "I:\\models\\ornith-ai\\loras\\ornith-1.5-9b-pi-lora-f16.gguf",
+		filename: "ornith-1.5-9b-pi-lora-f16.gguf",
+		size_bytes: 3_937_184,
+	};
+	const gateway = await startFakeGateway({
+		models: [
+			{
+				id: "ornith-9b",
+				name: "Ornith-1.5-9B",
+				context_window: 65536,
+				max_tokens: 16384,
+				reasoning: true,
+				input: ["text"],
+				path: "I:\\models\\ornith-ai\\ornith-1.5-9b.gguf",
+				runnable: true,
+				unavailable_reason: "",
+				available_loras: [lora],
+				lora_count: 1,
+			},
+		],
+	});
+	const agentDir = await mkdtemp(join(tmpdir(), "autotuner-ext-model-select-lora-"));
+	try {
+		const module = await import("../extensions/autotuner.ts");
+		const env = { ...cleanEnv, AUTOTUNER_API_URL: gateway.root, AUTOTUNER_API_KEY: TOKEN, PI_CODING_AGENT_DIR: agentDir };
+		const neon = { provider: "google-ai-ultra", id: "gemini-4-neon", name: "Gemini 4 Neon" };
+		const ornith = { provider: "autotuner", id: "ornith-9b", name: "Ornith-1.5-9B" };
+
+		await withEnv(env, async () => {
+			const piRun = fakePi();
+			let currentCtx;
+			// Emulate real Pi where pi.setModel emits model_select.
+			piRun.api.setModel = async (model) => {
+				const prev = currentCtx?.model;
+				piRun.setModelCalls.push(model);
+				if (currentCtx) currentCtx.model = model;
+				await piRun.handlers.get("model_select")({ type: "model_select", model, previousModel: prev, source: "set" }, currentCtx);
+				return true;
+			};
+			await module.default(piRun.api);
+			const stateCtx = fakeContext({ model: neon });
+			currentCtx = stateCtx.ctx;
+			stateCtx.registry.set("autotuner/ornith-9b", ornith);
+
+			// Persist an initial external choice first.
+			await piRun.handlers.get("model_select")({ type: "model_select", model: neon, previousModel: undefined, source: "set" }, stateCtx.ctx);
+
+			// 1. Esc in /model LoRA menu cancels launch, reverts to previousModel, sends 0 /switch, keeps persisted state intact.
+			stateCtx.ctx.ui.select = async () => undefined;
+			const switchesBefore = gateway.calls.filter((c) => c.path === "/api/v1/switch").length;
+			await piRun.handlers.get("model_select")({ type: "model_select", model: ornith, previousModel: neon, source: "set" }, stateCtx.ctx);
+			assert.equal(gateway.calls.filter((c) => c.path === "/api/v1/switch").length, switchesBefore);
+			assert.deepEqual(piRun.setModelCalls, [neon]);
+			assert.equal(stateCtx.ctx.model, neon);
+			const afterCancel = await module.readPersistedState();
+			assert.equal(afterCancel?.lastProvider, "google-ai-ultra");
+			assert.equal(afterCancel?.lastSelectedModelId, "gemini-4-neon");
+			assert.equal(afterCancel?.modelLoras, undefined);
+
+			// 2. Selecting the LoRA in /model activates it via /api/v1/switch and remembers it.
+			stateCtx.ctx.ui.select = async (_title, choices) => choices[1]; // "● Mit LoRA starten: ..."
+			stateCtx.ctx.model = ornith;
+			await piRun.handlers.get("model_select")({ type: "model_select", model: ornith, previousModel: neon, source: "set" }, stateCtx.ctx);
+			await piRun.handlers.get("before_provider_request")({ type: "before_provider_request", payload: { model: "ornith-9b", messages: [] } }, stateCtx.ctx);
+			const sw = gateway.calls.findLast((c) => c.path === "/api/v1/switch");
+			assert.deepEqual(sw.body.settings.lora_adapters, [{ path: lora.path, scale: 1, enabled: true }]);
+			const afterSelect = await module.readPersistedState();
+			assert.equal(afterSelect?.modelLoras?.["ornith-9b"]?.[0]?.filename, lora.filename);
+
+			// 3. /autotuner switch triggers the LoRA prompt only ONCE even when pi.setModel emits model_select.
+			gateway.state.active = null;
+			gateway.state.loras = [];
+			let selectCount = 0;
+			stateCtx.ctx.ui.select = async (_title, choices) => {
+				selectCount++;
+				return choices[0]; // "★ Letzte LoRA verwenden: ..."
+			};
+			await piRun.commands.get("autotuner").handler("switch ornith-9b", stateCtx.ctx);
+			assert.equal(selectCount, 1);
+
+			// 4. Ctrl+P model cycle applies remembered LoRA without opening a modal.
+			gateway.state.active = null;
+			gateway.state.loras = [];
+			stateCtx.ctx.ui.select = async () => {
+				throw new Error("cycle must not open LoRA menu");
+			};
+			await piRun.handlers.get("model_select")({ type: "model_select", model: ornith, previousModel: neon, source: "cycle" }, stateCtx.ctx);
+			await piRun.handlers.get("before_provider_request")({ type: "before_provider_request", payload: { model: "ornith-9b", messages: [] } }, stateCtx.ctx);
+			const cycleSwitch = gateway.calls.findLast((c) => c.path === "/api/v1/switch");
+			assert.deepEqual(cycleSwitch.body.settings.lora_adapters, [{ path: lora.path, scale: 1, enabled: true }]);
+		});
+	} finally {
+		await gateway.close();
+		await rm(agentDir, { recursive: true, force: true });
+	}
+});
+
+test("CLI --lora/--no-lora flags, smart active-server reuse & hot-swap, and local loras/ GGUF sidecar discovery", async () => {
+	const modelDir = await mkdtemp(join(tmpdir(), "autotuner-ext-sidecar-loras-"));
+	const lorasDir = join(modelDir, "loras");
+	await mkdir(lorasDir, { recursive: true });
+	const validLoraPath = join(lorasDir, "Muse-Glimmer-1.5-30B-Pi-Agent-v4-LoRA-F16.gguf");
+	const spaceBaseLoraPath = join(lorasDir, "Qwen4-35B-A3B-AtomicChat-Pi-LoRA-F16.gguf");
+	const wrongArchPath = join(lorasDir, "Muse-Glimmer-1.5-30B-wrong-arch.gguf");
+	const wrongSizePath = join(lorasDir, "Muse-Glimmer-1.5-7B-Pi-LoRA-F16.gguf");
+	const baseModelPath = join(lorasDir, "Muse-Glimmer-1.5-30B-not-a-lora.gguf");
+	await writeFile(
+		validLoraPath,
+		buildFakeGguf([
+			{ key: "general.type", type: "string", value: "adapter" },
+			{ key: "adapter.type", type: "string", value: "lora" },
+			{ key: "general.architecture", type: "string", value: "muse-glimmer" },
+			{ key: "general.base_model.0.name", type: "string", value: "Muse-Glimmer-1.5-30B" },
+			{ key: "adapter.lora.alpha", type: "f32", value: 32.0 },
+		]),
+	);
+	await writeFile(
+		spaceBaseLoraPath,
+		buildFakeGguf([
+			{ key: "general.type", type: "string", value: "adapter" },
+			{ key: "adapter.type", type: "string", value: "lora" },
+			{ key: "general.architecture", type: "string", value: "qwen4exp" },
+			{ key: "general.base_model.0.name", type: "string", value: "Qwen4 35B A3B" },
+			{ key: "adapter.lora.alpha", type: "f32", value: 16.0 },
+		]),
+	);
+	await writeFile(
+		wrongArchPath,
+		buildFakeGguf([
+			{ key: "general.type", type: "string", value: "adapter" },
+			{ key: "adapter.type", type: "string", value: "lora" },
+			{ key: "general.architecture", type: "string", value: "qwen35" },
+			{ key: "adapter.lora.alpha", type: "f32", value: 16.0 },
+		]),
+	);
+	await writeFile(
+		wrongSizePath,
+		buildFakeGguf([
+			{ key: "general.type", type: "string", value: "adapter" },
+			{ key: "adapter.type", type: "string", value: "lora" },
+			{ key: "general.architecture", type: "string", value: "muse-glimmer" },
+			{ key: "adapter.lora.alpha", type: "f32", value: 32.0 },
+		]),
+	);
+	await writeFile(
+		baseModelPath,
+		buildFakeGguf([
+			{ key: "general.type", type: "string", value: "model" },
+			{ key: "general.architecture", type: "string", value: "muse-glimmer" },
+		]),
+	);
+
+	const gateway = await startFakeGateway({
+		models: [
+			{
+				id: "muse-30b",
+				name: "Muse-Glimmer-1.5-30B",
+				context_window: 131072,
+				max_tokens: 16384,
+				reasoning: true,
+				input: ["text"],
+				path: join(modelDir, "Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf"),
+				runnable: true,
+				unavailable_reason: "",
+				architecture: "muse-glimmer",
+				available_loras: [],
+				lora_count: 0,
+			},
+			{
+				id: "qwen4-35b-a3b",
+				name: "Qwen4-35B-A3B",
+				context_window: 262144,
+				max_tokens: 16384,
+				reasoning: true,
+				input: ["text"],
+				path: join(modelDir, "Qwen4-35B-A3B-GSQ-RCO-IQ3_S.gguf"),
+				runnable: true,
+				unavailable_reason: "",
+				architecture: "qwen4exp",
+				available_loras: [],
+				lora_count: 0,
+			},
+		],
+	});
+	const agentDir = await mkdtemp(join(tmpdir(), "autotuner-ext-sidecar-state-"));
+	try {
+		const module = await import("../extensions/autotuner.ts");
+		const env = { ...cleanEnv, AUTOTUNER_API_URL: gateway.root, AUTOTUNER_API_KEY: TOKEN, PI_CODING_AGENT_DIR: agentDir };
+		const muse = { provider: "autotuner", id: "muse-30b", name: "Muse-Glimmer-1.5-30B" };
+
+		await withEnv(env, async () => {
+			const piRun = fakePi();
+			await module.default(piRun.api);
+			const cmd = piRun.commands.get("autotuner");
+			const { ctx, notifications, registry } = fakeContext();
+			registry.set("autotuner/muse-30b", muse);
+
+			// 1. Local sidecar discovery finds ONLY the valid matching GGUF LoRA even when API available_loras is empty.
+			let offered = [];
+			ctx.ui.select = async (_title, choices) => {
+				offered = choices;
+				return choices[1]; // "● Mit LoRA starten: ..."
+			};
+			await cmd.handler("switch muse-30b", ctx);
+			assert.equal(offered.length, 2);
+			assert.match(offered[1], /Muse-Glimmer-1\.5-30B-Pi-Agent-v4-LoRA-F16\.gguf/);
+			const firstSwitch = gateway.calls.findLast((c) => c.path === "/api/v1/switch");
+			assert.deepEqual(firstSwitch.body.settings.lora_adapters, [{ path: validLoraPath, scale: 1, enabled: true }]);
+
+			// 2. Smart active-server reuse: same model + exact same active LoRA performs 0 /switch calls (even if managed_by=manual).
+			gateway.state.managedBy = "manual";
+			const switchesBeforeReuse = gateway.calls.filter((c) => c.path === "/api/v1/switch").length;
+			ctx.ui.select = async (_title, choices) => choices[0]; // "★ Letzte LoRA verwenden: ..."
+			await cmd.handler("switch muse-30b", ctx);
+			assert.equal(gateway.calls.filter((c) => c.path === "/api/v1/switch").length, switchesBeforeReuse);
+			assert.match(notifications.at(-1).message, /bereits aktiv/);
+
+			// 3. Smart live hot-swap: --lora with a different scale on an already-preloaded LoRA uses POST /api/v1/lora-adapters with 0 /switch calls!
+			await cmd.handler("switch muse-30b --lora Pi-Agent-v4@0.85", ctx);
+			assert.equal(gateway.calls.filter((c) => c.path === "/api/v1/switch").length, switchesBeforeReuse);
+			assert.equal(gateway.state.loras[0].scale, 0.85);
+			assert.match(notifications.at(-1).message, /LoRAs live aktualisiert/);
+			const savedScale = await module.readPersistedState();
+			assert.equal(savedScale?.modelLoras?.["muse-30b"]?.[0]?.scale, 0.85);
+
+			// 4. --no-lora disables the live LoRA via hot-swap (0 /switch calls) while keeping saved modelLoras intact.
+			await cmd.handler("switch muse-30b --no-lora", ctx);
+			assert.equal(gateway.calls.filter((c) => c.path === "/api/v1/switch").length, switchesBeforeReuse);
+			assert.equal(gateway.state.loras[0].active, false);
+			const savedAfterCliNoLora = await module.readPersistedState();
+			assert.equal(savedAfterCliNoLora?.modelLoras?.["muse-30b"]?.[0]?.scale, 0.85);
+
+			// 5. Conflicting --lora and --no-lora flags report a warning without switching.
+			await cmd.handler("switch muse-30b --lora Pi-Agent-v4 --no-lora", ctx);
+			assert.equal(notifications.at(-1).level, "warning");
+			assert.match(notifications.at(-1).message, /--no-lora/);
+
+			// 6. Space-separated MoE base_model name ("Qwen4 35B A3B") matches hyphenated filename ("Qwen4-35B-A3B-...").
+			let qwenOffered = [];
+			ctx.ui.select = async (_title, choices) => {
+				qwenOffered = choices;
+				return undefined;
+			};
+			await cmd.handler("switch qwen4-35b-a3b", ctx);
+			assert.equal(qwenOffered.length, 2);
+			assert.match(qwenOffered[1], /Qwen4-35B-A3B-AtomicChat-Pi-LoRA-F16\.gguf/);
+		});
+	} finally {
+		await gateway.close();
+		await rm(modelDir, { recursive: true, force: true });
 		await rm(agentDir, { recursive: true, force: true });
 	}
 });

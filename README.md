@@ -168,9 +168,10 @@ per-model launch setting; the extension only asks for a model ID.
   from `GET /api/v1/models`, marking the active model (●), runnable ones (○),
   non-runnable entries (✗) with AutoTuner's reason, and MoE/QSA capability
   badges when advertised (AutoTuner ≥ 5.7.3). `status`, `models`,
-  `switch <id> [--runtime <id>] [--restart]`, `last`, `settings [id]`,
+  `switch <id> [--runtime <id>] [--restart] [--lora <name[@scale]>|--no-lora]`,
+  `lora [list|on|off|scale|apply|clear|forget [id]]`, `last`, `settings [id]`,
   `set <key=value ...> [--model <id>] [--restart]`, `reset [id] [--restart]`,
-  `stop`, `runtimes`, `refresh`, `health`, and `help` are the subcommands; a
+  `stop [--force]`, `runtimes`, `refresh`, `health`, and `help` are the subcommands; a
   successful switch also activates the model in Pi. `last` reloads the last
   AutoTuner model started interactively, and the interactive switcher tags it
   with `[zuletzt]` while idle. `runtimes` lists the
@@ -182,6 +183,35 @@ per-model launch setting; the extension only asks for a model ID.
   health wait explicitly (`timeout_s`) and the client waits slightly longer, so
   a slow load is reported by the gateway's `switch_timeout` rather than a socket
   error.
+- **Interactive 2nd LoRA launch menu & per-model LoRA memory (v4.3).** Whenever
+  a local AutoTuner model has compatible LoRAs, starting it through
+  `/autotuner`, `/autotuner switch <id>`, `/autotuner last`, or Pi's native
+  `/model` selector opens a **2nd interactive menu** asking which LoRA(s) to
+  activate (0, 1, or multiple LoRAs via `☐`/`☑` toggle rows). Models with no
+  compatible LoRAs, headless runs, and `AUTOTUNER_LORA_PROMPT=0` skip the menu
+  cleanly; pressing `Esc` cancels the launch cleanly (reverting `/model` to the
+  previous model without calling `/api/v1/switch` or mutating state).
+  - **Per-model LoRA memory at index 0 (never skipped):** Starting a model with
+    one or more LoRAs saves that stack under `modelLoras[modelId]` in gitignored
+    `~/.pi/agent/autotuner-state.json` (and live `/autotuner lora` scale/toggle
+    changes keep it synced). On the next start of that model, the 2nd menu is
+    still shown—never skipped—with **`★ Letzte LoRA(s) verwenden: ...`** placed
+    at **index 0 (auto-selected)** so a single `Enter` confirms the previous
+    stack, followed by `○ Ohne LoRAs starten` (a one-off launch without LoRAs
+    that preserves the remembered stack) and `✎ Letzte Auswahl anpassen` (for
+    models with 2+ LoRAs). Use `/autotuner lora forget [model-id]` to clear a
+    model's remembered stack, or pass `--lora <name[@scale]>` / `--no-lora` to
+    `/autotuner switch` for scripted launches.
+  - **Live local sidecar discovery & smart active-server reuse:** In addition to
+    AutoTuner's `available_loras` catalogue, the extension inspects the model's
+    local sidecar folders (`loras/`, `lora/`, `adapters/`, `adapter/`) via a
+    bounded GGUF v3 header parser (checking architecture and parameter-size
+    compatibility), so newly downloaded LoRAs appear immediately without waiting
+    for an AutoTuner GUI refresh. When the requested model is already running
+    with the exact requested LoRAs, it reuses the server with zero restarts
+    (preserving `managed_by: "manual"` servers); when all requested LoRAs are
+    already preloaded, it hot-swaps live via `POST /api/v1/lora-adapters`
+    without restarting `llama-server`.
 - **Credentials.** Environment (`AUTOTUNER_API_URL` + `AUTOTUNER_API_KEY`, or
   `AUTOTUNER_CONTROL_API_PORT`/`AUTOTUNER_CONTROL_API_KEY`) wins, then the
   `control_api.json` sidecar AutoTuner ≥ 5.3.9 writes next to its settings,
@@ -608,6 +638,17 @@ The runtime dependency audit still reports **two pre-existing findings**:
 `hono` 4.13.1 (moderate) and `smol-toml` 1.7.0 (high). The v3.0 lockfile produces
 the same findings; this scoped repair does not remediate them. The editor-only
 production audit reports zero findings.
+
+#### v4.3: Interactive LoRA Launch Menu, Per-Model LoRA Memory & Live Sidecar Discovery
+
+- **Interactive 2nd LoRA launch menu across `/autotuner` and `/model` (`agent/extensions/autotuner.ts`)**:
+  - Opening `/autotuner`, `/autotuner switch <id>`, `/autotuner last`, or selecting an AutoTuner model via `/model` (`model_select` `source: "set"`) now opens a 2nd interactive menu (`promptSingleLora` / `promptMultiLoras`) whenever compatible LoRAs exist, supporting zero, single, or multi-LoRA checkbox selection (`☐`/`☑` rows with `▶ Mit N LoRAs starten: ...` at index 0 once toggled). Models without LoRAs, headless contexts, and `AUTOTUNER_LORA_PROMPT=0` bypass the prompt cleanly; pressing `Esc` cancels cleanly (and reverts `pi.setModel(event.previousModel)` under `suppressModelSelect` on `/model` without calling `/api/v1/switch` or modifying state).
+  - **Per-model LoRA memory (`modelLoras` in gitignored `~/.pi/agent/autotuner-state.json`, schema 1, capped at 64 KiB / 200 models):** Whenever a model launches with specific LoRAs (or is tuned live via `/autotuner lora on|scale|apply`), that exact stack and scale set is remembered per `modelId`. Re-launching the model **never skips** the 2nd menu and puts **`★ Letzte LoRA(s) verwenden: ...`** at **index 0 (auto-selected)** for one-`Enter` reuse, alongside `○ Ohne LoRAs starten` (preserves remembered LoRAs on one-off runs) and `✎ Letzte Auswahl anpassen` (pre-selects the saved stack for editing). Added `/autotuner lora forget [model-id]` (with tab completion) and `/autotuner switch <id> --lora <name[@scale]> | --no-lora`.
+  - **Live local GGUF v3 sidecar discovery & smart active-server reuse/hot-swap:** Merges AutoTuner's `available_loras` with local `<model_dir>/{loras,lora,adapters,adapter}/*.gguf` files validated via a bounded 64 KiB GGUF v3 header parser (verifying `adapter`/`lora` metadata, architecture, and parameter-size compatibility including space-separated MoE names like `"Qwen4 35B A3B"`), so newly dropped LoRAs are selectable immediately before an AutoTuner GUI refresh. Re-selecting an already-running model reuses the server with zero restarts on exact LoRA matches (protecting `managed_by: "manual"` servers) or hot-swaps preloaded adapters live via `POST /api/v1/lora-adapters` + non-restarting `PATCH /api/v1/models/<id>/settings`.
+- **Skills & validation**:
+  - Updated `agent/skills/pi-model-routing/SKILL.md` (`version: 9`) to document the interactive 2nd LoRA menu and per-model `modelLoras` memory.
+  - Added 4 comprehensive test suites in `agent/tests/autotuner.test.mjs` covering single/multi-LoRA menus, index-0 memory, one-off no-LoRA preservation, live scale sync, `lora forget`, `/model` `Esc` revert and no-double-prompt guard, CLI `--lora`/`--no-lora`, smart reuse & hot-swap, and binary GGUF v3 sidecar filtering.
+  - **Validation:** `tsc --noEmit`, **116 unit tests**, `skill:lint` (**107 skills, 0 errors**), local & global Pi **1.10.0** `npm run test:installed` (**21 entry points, 50 tools, 0 errors**), isolated CLI load of all 7 local extensions, idempotent `postinstall.cjs`, `fallow` (`0%` dead code & zero clones in `autotuner.ts`), and live read-only verification against AutoTuner **v5.8.4** (confirming live discovery of all 13 Pi LoRAs across all 7 model families without disrupting the running server or `autotuner-state.json`) all pass. `npm audit` remains unchanged from v4.2 (only upstream transitive advisories in `@earendil-works/pi-coding-agent`, `pi-web-access`, and `pi-prompt-template-model`; no forced downgrades).
 
 #### v4.2: Unified Last-Model Memory (AutoTuner + Subscriptions + API), Pi 1.10.0 Alignment & 2026 Skill Research Upgrade
 

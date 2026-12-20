@@ -63,7 +63,7 @@ import type {
 	ProviderModelConfig,
 } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -79,7 +79,10 @@ const SIDECAR_FILE = "control_api.json";
 const SETTINGS_FILE = "autotuner_settings.json";
 const STATE_FILE = "autotuner-state.json";
 const MAX_SIDECAR_BYTES = 64 * 1024;
-const MAX_STATE_BYTES = 16 * 1024;
+const MAX_STATE_BYTES = 64 * 1024;
+const MAX_REMEMBERED_LORA_MODELS = 200;
+const MAX_GGUF_HEADER_BYTES = 64 * 1024;
+const LORA_SIDECAR_SUBDIRS = ["loras", "lora", "adapters", "adapter"] as const;
 const MAX_SETTINGS_BYTES = 512 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_CATALOGUE_ENTRIES = 10_000;
@@ -106,8 +109,8 @@ const COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 const SUBCOMMANDS: AutocompleteItem[] = [
 	{ value: "status", label: "status", description: "Gateway- und Modellstatus anzeigen" },
 	{ value: "models", label: "models", description: "Alle erkannten Modelle mit Lauffähigkeit auflisten" },
-	{ value: "switch", label: "switch", description: "switch <model-id> [--runtime <id>] [--restart]: Modell über AutoTuner laden" },
-	{ value: "lora", label: "lora", description: "lora [list|on <name> [scale]|off <name>|scale <name> <val>|apply ...|clear]: LoRAs live umschalten" },
+	{ value: "switch", label: "switch", description: "switch <model-id> [--runtime <id>] [--restart] [--lora <name[@scale]>|--no-lora]: Modell laden" },
+	{ value: "lora", label: "lora", description: "lora [list|on <name> [scale]|off <name>|scale <name> <val>|apply ...|clear|forget [id]]: LoRAs verwalten" },
 	{ value: "last", label: "last", description: "Zuletzt über AutoTuner gestartetes Modell laden" },
 	{ value: "settings", label: "settings", description: "settings [model-id]: AutoTuner-Tuning, Speicher & Limits anzeigen" },
 	{ value: "set", label: "set", description: "set <key=value ...> [--model <id>] [--restart]: AutoTuner-Setting setzen" },
@@ -125,6 +128,7 @@ const LORA_SUBCOMMANDS: AutocompleteItem[] = [
 	{ value: "lora scale", label: "scale", description: "lora scale <id|name> <scale>: Scale live setzen (merge)" },
 	{ value: "lora apply", label: "apply", description: "lora apply <id|name>=<scale> ...: Exakten LoRA-Stack live setzen" },
 	{ value: "lora clear", label: "clear", description: "Alle vorgeladenen LoRAs live auf 0.0 setzen" },
+	{ value: "lora forget", label: "forget", description: "lora forget [model-id]: Gemerkte Start-LoRAs für ein Modell löschen" },
 ];
 /**
  * Error codes emitted by AutoTuner after it already stopped the previously
@@ -302,6 +306,11 @@ function restoreLastModelEnabled(env: NodeJS.ProcessEnv = process.env): boolean 
 	return envBool(env.AUTOTUNER_RESTORE_LAST_MODEL) !== false;
 }
 
+/** True unless AUTOTUNER_LORA_PROMPT is set to 0/false/no/off. */
+function loraPromptEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+	return envBool(env.AUTOTUNER_LORA_PROMPT) !== false;
+}
+
 /**
  * Controls startup adoption of an already-running/loading AutoTuner model:
  * - "smart" (default): adopt when last chat ended on AutoTuner (or no external
@@ -314,6 +323,12 @@ function autoSelectActiveMode(env: NodeJS.ProcessEnv = process.env): "off" | "sm
 	if (raw === "always" || raw === "force") return "always";
 	if (envBool(raw) === false) return "off";
 	return "smart";
+}
+
+interface SavedLoraItem {
+	filename: string;
+	path?: string;
+	scale: number;
 }
 
 interface PersistedAutoTunerState {
@@ -333,6 +348,8 @@ interface PersistedAutoTunerState {
 	/** Last non-AutoTuner (subscription/API) provider + model ID, used as fallback when AutoTuner is offline. */
 	lastExternalProvider?: string;
 	lastExternalModelId?: string;
+	/** Remembered non-empty LoRA stack per AutoTuner model ID from the last launch with specific LoRAs. */
+	modelLoras?: Record<string, SavedLoraItem[]>;
 	updatedAt: number;
 }
 
@@ -347,6 +364,52 @@ function resolveStatePath(envOrPath: NodeJS.ProcessEnv | string = process.env): 
 
 function nonEmptyTrimmed(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function loraFilename(rawPathOrName: string): string {
+	const trimmed = rawPathOrName.trim();
+	const parts = trimmed.split(/[\\/]/);
+	return parts[parts.length - 1] || trimmed;
+}
+
+function parseSavedLoraList(raw: unknown): SavedLoraItem[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const seen = new Set<string>();
+	const items: SavedLoraItem[] = [];
+	for (const entry of raw) {
+		if (!entry || typeof entry !== "object") continue;
+		const rec = entry as Record<string, unknown>;
+		const rawPath = nonEmptyTrimmed(rec.path);
+		const rawFilename = nonEmptyTrimmed(rec.filename) ?? (rawPath ? loraFilename(rawPath) : undefined);
+		if (!rawFilename) continue;
+		const key = rawFilename.toLowerCase();
+		if (seen.has(key)) continue;
+		const rawScale = typeof rec.scale === "number" ? rec.scale : 1.0;
+		if (!Number.isFinite(rawScale) || rawScale < -10 || rawScale > 10) continue;
+		seen.add(key);
+		items.push({
+			filename: rawFilename,
+			...(rawPath ? { path: rawPath } : {}),
+			scale: Math.round(rawScale * 10_000) / 10_000,
+		});
+	}
+	return items.length > 0 ? items : undefined;
+}
+
+function parsePersistedModelLoras(raw: unknown): Record<string, SavedLoraItem[]> | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const result: Record<string, SavedLoraItem[]> = {};
+	let count = 0;
+	for (const [modelId, list] of Object.entries(raw as Record<string, unknown>)) {
+		const cleanId = modelId.trim();
+		if (!cleanId) continue;
+		const parsed = parseSavedLoraList(list);
+		if (!parsed) continue;
+		result[cleanId] = parsed;
+		count++;
+		if (count >= MAX_REMEMBERED_LORA_MODELS) break;
+	}
+	return count > 0 ? result : undefined;
 }
 
 export function parsePersistedState(raw: string): PersistedAutoTunerState | undefined {
@@ -365,13 +428,14 @@ export function parsePersistedState(raw: string): PersistedAutoTunerState | unde
 		lastExternalProvider = lastProvider;
 		lastExternalModelId = lastSelectedModelId;
 	}
-	if (!lastModelId && (!lastProvider || !lastSelectedModelId)) return undefined;
+	const modelLoras = parsePersistedModelLoras(record.modelLoras);
+	if (!lastModelId && (!lastProvider || !lastSelectedModelId) && !modelLoras) return undefined;
 	const restoreOnStart =
 		typeof record.restoreOnStart === "boolean"
 			? record.restoreOnStart
 			: lastProvider
 				? lastProvider === PROVIDER_ID
-				: true;
+				: Boolean(lastModelId);
 	const updatedAt = typeof record.updatedAt === "number" && Number.isFinite(record.updatedAt) ? record.updatedAt : 0;
 	return {
 		schema: 1,
@@ -379,6 +443,7 @@ export function parsePersistedState(raw: string): PersistedAutoTunerState | unde
 		restoreOnStart,
 		...(lastProvider && lastSelectedModelId ? { lastProvider, lastSelectedModelId } : {}),
 		...(lastExternalProvider && lastExternalModelId ? { lastExternalProvider, lastExternalModelId } : {}),
+		...(modelLoras ? { modelLoras } : {}),
 		updatedAt,
 	};
 }
@@ -747,6 +812,19 @@ interface RuntimesResponse {
 	active_runtime?: string | null;
 }
 
+interface CatalogueLora {
+	path: string;
+	filename?: string;
+	name?: string;
+	architecture?: string;
+	base_model?: string;
+	alpha?: number | null;
+	rank?: number | null;
+	dtype?: string | null;
+	tensor_count?: number | null;
+	size_bytes?: number | null;
+}
+
 interface CatalogueModel {
 	id: string;
 	name: string;
@@ -770,6 +848,7 @@ interface CatalogueModel {
 	expert_used_count_overridable?: boolean;
 	indexer_top_k_default?: number | null;
 	indexer_kpool?: number | null;
+	available_loras?: CatalogueLora[] | null;
 	lora_count?: number | null;
 }
 
@@ -1431,15 +1510,50 @@ function parseSetArgs(raw: string): { modelId?: string; restart: boolean; patch:
 	return { modelId, restart, patch };
 }
 
-function parseSwitchArgs(raw: string): { target: string; runtimeId?: string; forceRestart: boolean } {
+function parseSwitchLoraSpec(raw: string): SavedLoraItem {
+	const cleaned = raw.trim();
+	if (!cleaned) {
+		throw new Error("Leerer --lora Wert. Erwartet <name|filename>[@scale].");
+	}
+	const atIdx = cleaned.lastIndexOf("@");
+	const eqIdx = cleaned.lastIndexOf("=");
+	const sep = Math.max(atIdx, eqIdx);
+	if (sep > 0) {
+		const target = cleaned.slice(0, sep).trim();
+		const scaleStr = cleaned.slice(sep + 1).trim();
+		if (target && scaleStr) {
+			const scale = parseFiniteScale(scaleStr, target);
+			return { filename: loraFilename(target), path: target, scale };
+		}
+	}
+	return { filename: loraFilename(cleaned), path: cleaned, scale: 1.0 };
+}
+
+interface ParsedSwitchArgs {
+	target: string;
+	runtimeId?: string;
+	forceRestart: boolean;
+	loras?: SavedLoraItem[];
+	noLora: boolean;
+}
+
+function parseSwitchArgs(raw: string): ParsedSwitchArgs {
 	const tokens = splitCommandTokens(raw);
 	const positionals: string[] = [];
 	let runtimeId: string | undefined;
 	let forceRestart = false;
+	let noLora = false;
+	const loras: SavedLoraItem[] = [];
 	for (let i = 0; i < tokens.length; i++) {
 		const token = tokens[i];
 		if (token === "--restart" || token === "--force-restart") {
 			forceRestart = true;
+		} else if (token === "--no-lora" || token === "--no-loras") {
+			noLora = true;
+		} else if (token === "--lora" && i + 1 < tokens.length) {
+			loras.push(parseSwitchLoraSpec(tokens[++i]));
+		} else if (token.startsWith("--lora=")) {
+			loras.push(parseSwitchLoraSpec(token.slice("--lora=".length)));
 		} else if ((token === "--runtime" || token === "--runtime-id") && i + 1 < tokens.length) {
 			runtimeId = tokens[++i];
 		} else if (token.startsWith("--runtime=")) {
@@ -1450,7 +1564,16 @@ function parseSwitchArgs(raw: string): { target: string; runtimeId?: string; for
 			positionals.push(token);
 		}
 	}
-	return { target: positionals.join(" "), runtimeId: runtimeId?.trim() || undefined, forceRestart };
+	if (noLora && loras.length > 0) {
+		throw new Error("--no-lora kann nicht gleichzeitig mit --lora verwendet werden.");
+	}
+	return {
+		target: positionals.join(" "),
+		runtimeId: runtimeId?.trim() || undefined,
+		forceRestart,
+		...(loras.length > 0 ? { loras } : {}),
+		noLora,
+	};
 }
 
 function parseLoraSelector(raw: string, scale: number): Record<string, unknown> {
@@ -1470,6 +1593,7 @@ function parseFiniteScale(raw: string, label: string): number {
 type LoraAction =
 	| { kind: "list" }
 	| { kind: "interactive" }
+	| { kind: "forget"; modelId?: string }
 	| { kind: "patch"; body: Record<string, unknown> };
 
 export function parseLoraArgs(raw: string): LoraAction {
@@ -1477,6 +1601,10 @@ export function parseLoraArgs(raw: string): LoraAction {
 	if (tokens.length === 0) return { kind: "interactive" };
 	const verb = tokens[0].toLowerCase();
 	if (verb === "list" || verb === "status") return { kind: "list" };
+	if (verb === "forget" || verb === "unremember") {
+		const target = tokens.slice(1).join(" ").trim();
+		return { kind: "forget", ...(target ? { modelId: target } : {}) };
+	}
 	if (verb === "clear" || verb === "none" || verb === "reset") {
 		return { kind: "patch", body: { disable_all: true } };
 	}
@@ -1512,8 +1640,393 @@ export function parseLoraArgs(raw: string): LoraAction {
 		return { kind: "patch", body: { adapters, merge: false } };
 	}
 	throw new Error(
-		`Unbekanntes LoRA-Unterkommando "${tokens[0]}". Erwartet: list, on <name> [scale], off <name>, scale <name> <val>, apply <name>=<scale> ..., clear.`,
+		`Unbekanntes LoRA-Unterkommando "${tokens[0]}". Erwartet: list, on <name> [scale], off <name>, scale <name> <val>, apply <name>=<scale> ..., clear, forget [model-id].`,
 	);
+}
+
+// ---------------------------------------------------------------------------
+// Local LoRA sidecar discovery & interactive 2nd-menu selection
+
+const SIZE_LABEL_RE = /(?:^|[^a-z0-9.])(e?\d+(?:\.\d+)?)b(?:[-_.\s]?a(\d+(?:\.\d+)?)b)?(?![a-z0-9])/gi;
+const PI_LORA_TAG_RE = /(?:^|[-_.\s])(pi|harbor|super-adapter)(?:[-_.\s]|$)/i;
+
+function extractSizeLabels(text: string): Set<string> {
+	const cleaned = text
+		.toLowerCase()
+		.replace(/\.gguf$/i, "")
+		.replace(/-\d{5}-of-\d{5}$/i, "")
+		.replace(/(?:^|[-_.])(?:ud[-_.]?)?(?:iq\d+_[a-z0-9_]+|q\d+_[a-z0-9_]+|bf16|f16|f32|mxfp4|fp\d+)(?=$|[-_.])/gi, "");
+	const labels = new Set<string>();
+	for (const match of cleaned.matchAll(SIZE_LABEL_RE)) {
+		const total = match[1];
+		const active = match[2];
+		labels.add(active ? `${total}b-a${active}b` : `${total}b`);
+	}
+	return labels;
+}
+
+function sizeLabelsConflict(modelNameOrPath: string, candidateNameOrBase: string): boolean {
+	if (!modelNameOrPath || !candidateNameOrBase) return false;
+	const a = extractSizeLabels(modelNameOrPath);
+	const b = extractSizeLabels(candidateNameOrBase);
+	if (a.size === 0 || b.size === 0) return false;
+	for (const label of a) {
+		if (b.has(label)) return false;
+	}
+	return true;
+}
+
+const GGUF_SCALAR_BYTES: Record<number, number> = {
+	0: 1,
+	1: 1,
+	2: 2,
+	3: 2,
+	4: 4,
+	5: 4,
+	6: 4,
+	7: 1,
+	10: 8,
+	11: 8,
+	12: 8,
+};
+
+interface GgufCursor {
+	buf: Buffer;
+	len: number;
+	offset: number;
+}
+
+function readGgufString(cursor: GgufCursor): string | undefined {
+	if (cursor.offset + 8 > cursor.len) return undefined;
+	const rawLen = cursor.buf.readBigUInt64LE(cursor.offset);
+	cursor.offset += 8;
+	if (rawLen > BigInt(cursor.len - cursor.offset)) return undefined;
+	const byteLen = Number(rawLen);
+	const text = cursor.buf.subarray(cursor.offset, cursor.offset + byteLen).toString("utf8");
+	cursor.offset += byteLen;
+	return text;
+}
+
+function readOrSkipGgufValue(cursor: GgufCursor, type: number, keep: boolean): unknown {
+	if (type === 8) {
+		const str = readGgufString(cursor);
+		if (str === undefined) return undefined;
+		return keep ? str : true;
+	}
+	if (type === 9) {
+		if (cursor.offset + 12 > cursor.len) return undefined;
+		const elemType = cursor.buf.readUInt32LE(cursor.offset);
+		const rawCount = cursor.buf.readBigUInt64LE(cursor.offset + 4);
+		cursor.offset += 12;
+		const scalar = GGUF_SCALAR_BYTES[elemType];
+		if (scalar !== undefined) {
+			const bytes = rawCount * BigInt(scalar);
+			if (bytes > BigInt(cursor.len - cursor.offset)) return undefined;
+			cursor.offset += Number(bytes);
+			return true;
+		}
+		if (rawCount > 10_000n) return undefined;
+		const count = Number(rawCount);
+		for (let i = 0; i < count; i++) {
+			if (readOrSkipGgufValue(cursor, elemType, false) === undefined) return undefined;
+		}
+		return true;
+	}
+	const scalar = GGUF_SCALAR_BYTES[type];
+	if (scalar === undefined || cursor.offset + scalar > cursor.len) return undefined;
+	let value: unknown = true;
+	if (keep) {
+		if (type === 6) value = cursor.buf.readFloatLE(cursor.offset);
+		else if (type === 12) value = cursor.buf.readDoubleLE(cursor.offset);
+		else if (type === 4) value = cursor.buf.readUInt32LE(cursor.offset);
+		else if (type === 5) value = cursor.buf.readInt32LE(cursor.offset);
+	}
+	cursor.offset += scalar;
+	return value;
+}
+
+const WANTED_GGUF_KEYS = new Set([
+	"general.type",
+	"adapter.type",
+	"general.architecture",
+	"general.name",
+	"general.base_model.0.name",
+	"adapter.lora.alpha",
+]);
+
+async function readLocalGgufLoraHeader(filePath: string): Promise<CatalogueLora | undefined> {
+	let handle: Awaited<ReturnType<typeof open>> | undefined;
+	try {
+		const info = await stat(filePath);
+		if (!info.isFile() || info.size < 32) return undefined;
+		const readLen = Math.min(info.size, MAX_GGUF_HEADER_BYTES);
+		const buf = Buffer.allocUnsafe(readLen);
+		handle = await open(filePath, "r");
+		const { bytesRead } = await handle.read(buf, 0, readLen, 0);
+		if (bytesRead < 24 || buf.subarray(0, 4).toString("ascii") !== "GGUF") return undefined;
+		const version = buf.readUInt32LE(4);
+		if (version < 2 || version > 3) return undefined;
+		const nTensors = Number(buf.readBigUInt64LE(8));
+		const nKv = Number(buf.readBigUInt64LE(16));
+		if (!Number.isSafeInteger(nKv) || nKv > 4096) return undefined;
+
+		const cursor: GgufCursor = { buf, len: bytesRead, offset: 24 };
+		const kv: Record<string, unknown> = {};
+		for (let i = 0; i < nKv; i++) {
+			const key = readGgufString(cursor);
+			if (key === undefined || cursor.offset + 4 > cursor.len) break;
+			const vType = cursor.buf.readUInt32LE(cursor.offset);
+			cursor.offset += 4;
+			const keep = WANTED_GGUF_KEYS.has(key);
+			const val = readOrSkipGgufValue(cursor, vType, keep);
+			if (val === undefined) break;
+			if (keep) kv[key] = val;
+		}
+
+		const generalType = typeof kv["general.type"] === "string" ? kv["general.type"].toLowerCase() : "";
+		const adapterType = typeof kv["adapter.type"] === "string" ? kv["adapter.type"].toLowerCase() : "";
+		const alpha = typeof kv["adapter.lora.alpha"] === "number" && Number.isFinite(kv["adapter.lora.alpha"]) ? kv["adapter.lora.alpha"] : undefined;
+		const isLora =
+			(generalType === "adapter" && adapterType === "lora") ||
+			(alpha !== undefined && generalType !== "model");
+		if (!isLora) return undefined;
+
+		const filename = loraFilename(filePath);
+		return {
+			path: filePath,
+			filename,
+			name: typeof kv["general.name"] === "string" && kv["general.name"].trim() ? kv["general.name"].trim() : filename,
+			architecture: typeof kv["general.architecture"] === "string" ? kv["general.architecture"].trim() : undefined,
+			base_model: typeof kv["general.base_model.0.name"] === "string" ? kv["general.base_model.0.name"].trim() : undefined,
+			alpha: alpha ?? null,
+			tensor_count: Number.isSafeInteger(nTensors) ? nTensors : null,
+			size_bytes: info.size,
+		};
+	} catch {
+		return undefined;
+	} finally {
+		await handle?.close().catch(() => undefined);
+	}
+}
+
+function isCompatibleLocalSidecarLora(
+	parsed: CatalogueLora,
+	entryName: string,
+	modelArch: string,
+	modelLabel: string,
+): boolean {
+	const candArch = parsed.architecture?.trim().toLowerCase() || "";
+	if (modelArch && candArch && modelArch !== candArch) return false;
+	if (sizeLabelsConflict(modelLabel, entryName)) return false;
+	return !(parsed.base_model && sizeLabelsConflict(modelLabel, parsed.base_model));
+}
+
+async function scanLocalSidecarLoras(model: CatalogueModel, seen: Set<string>): Promise<CatalogueLora[]> {
+	if (!model.path?.trim()) return [];
+	const modelDir = dirname(model.path);
+	const modelLabel = loraFilename(model.path);
+	const modelArch = model.architecture?.trim().toLowerCase() || "";
+	const localExtras: CatalogueLora[] = [];
+	for (const sub of LORA_SIDECAR_SUBDIRS) {
+		const dirPath = join(modelDir, sub);
+		const entries = await readdir(dirPath).catch(() => undefined);
+		if (!entries) continue;
+		for (const entry of entries) {
+			const key = entry.toLowerCase();
+			if (!key.endsWith(".gguf") || seen.has(key)) continue;
+			const parsed = await readLocalGgufLoraHeader(join(dirPath, entry));
+			if (!parsed || !isCompatibleLocalSidecarLora(parsed, entry, modelArch, modelLabel)) continue;
+			seen.add(key);
+			localExtras.push(parsed);
+		}
+	}
+	localExtras.sort((a, b) => (a.filename ?? a.path).localeCompare(b.filename ?? b.path, undefined, { sensitivity: "base" }));
+	return localExtras;
+}
+
+async function resolveAvailableLoras(model: CatalogueModel): Promise<CatalogueLora[]> {
+	const result: CatalogueLora[] = [];
+	const seen = new Set<string>();
+	const apiList = Array.isArray(model.available_loras) ? model.available_loras : [];
+	for (const raw of apiList) {
+		if (!raw || typeof raw !== "object" || typeof raw.path !== "string" || !raw.path.trim()) continue;
+		const filename = raw.filename?.trim() || loraFilename(raw.path);
+		const key = filename.toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		result.push({ ...raw, filename });
+	}
+	const localExtras = await scanLocalSidecarLoras(model, seen);
+	return [...result, ...localExtras];
+}
+
+function formatLoraBytes(bytes: number | null | undefined): string {
+	if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return "";
+	const mb = bytes / (1024 * 1024);
+	return mb < 1 ? "<1 MB" : `${Math.round(mb)} MB`;
+}
+
+function formatAvailableLoraLabel(lora: CatalogueLora, scale?: number): string {
+	const file = lora.filename?.trim() || loraFilename(lora.path);
+	const bits: string[] = [];
+	if (PI_LORA_TAG_RE.test(file) || (lora.name && PI_LORA_TAG_RE.test(lora.name))) bits.push("Pi");
+	if (typeof lora.rank === "number" && lora.rank > 0) bits.push(`r${lora.rank}`);
+	const sizeText = formatLoraBytes(lora.size_bytes);
+	if (sizeText) bits.push(sizeText);
+	if (scale !== undefined && Math.abs(scale - 1.0) > 1e-6) bits.push(`@${scale.toFixed(2)}`);
+	return bits.length > 0 ? `${file} (${bits.join(", ")})` : file;
+}
+
+function formatSavedLoraItem(item: SavedLoraItem): string {
+	return Math.abs(item.scale - 1.0) > 1e-6 ? `${item.filename}@${item.scale.toFixed(2)}` : item.filename;
+}
+
+function formatSavedLoraSummary(items: readonly SavedLoraItem[]): string {
+	if (items.length <= 3) return items.map(formatSavedLoraItem).join(", ");
+	return `${items.slice(0, 2).map(formatSavedLoraItem).join(", ")} +${items.length - 2} weitere`;
+}
+
+function matchSavedLoras(saved: readonly SavedLoraItem[] | undefined, available: readonly CatalogueLora[]): SavedLoraItem[] {
+	if (!saved || saved.length === 0 || available.length === 0) return [];
+	const byFile = new Map<string, CatalogueLora>();
+	const byPath = new Map<string, CatalogueLora>();
+	for (const lora of available) {
+		const file = (lora.filename?.trim() || loraFilename(lora.path)).toLowerCase();
+		byFile.set(file, lora);
+		byPath.set(lora.path.trim().toLowerCase(), lora);
+	}
+	const matched: SavedLoraItem[] = [];
+	const seen = new Set<string>();
+	for (const item of saved) {
+		const hit =
+			(item.path ? byPath.get(item.path.trim().toLowerCase()) : undefined) ??
+			byFile.get(item.filename.trim().toLowerCase());
+		if (!hit) continue;
+		const resolvedFile = hit.filename?.trim() || loraFilename(hit.path);
+		const key = resolvedFile.toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		matched.push({ filename: resolvedFile, path: hit.path, scale: item.scale });
+	}
+	return matched;
+}
+
+type LoraPromptOutcome =
+	| { kind: "cancelled" }
+	| { kind: "skip" }
+	| { kind: "selected"; loras: SavedLoraItem[] };
+
+async function promptSingleLora(
+	ctx: ExtensionContext,
+	title: string,
+	lora: CatalogueLora,
+	saved: SavedLoraItem[],
+): Promise<LoraPromptOutcome> {
+	const choices: string[] = [];
+	const results: SavedLoraItem[][] = [];
+	const file = lora.filename?.trim() || loraFilename(lora.path);
+	if (saved.length > 0) {
+		choices.push(`★ Letzte LoRA verwenden: ${formatSavedLoraItem(saved[0])}`);
+		results.push(saved);
+		choices.push("○ Ohne LoRAs starten");
+		results.push([]);
+		if (Math.abs(saved[0].scale - 1.0) > 1e-6) {
+			choices.push(`● Mit Standard-Scale starten: ${formatAvailableLoraLabel(lora)} (1.00)`);
+			results.push([{ filename: file, path: lora.path, scale: 1.0 }]);
+		}
+	} else {
+		choices.push("○ Ohne LoRAs starten");
+		results.push([]);
+		choices.push(`● Mit LoRA starten: ${formatAvailableLoraLabel(lora)}`);
+		results.push([{ filename: file, path: lora.path, scale: 1.0 }]);
+	}
+	const picked = await ctx.ui.select(title, choices);
+	if (!picked) return { kind: "cancelled" };
+	const idx = choices.indexOf(picked);
+	return idx >= 0 ? { kind: "selected", loras: results[idx] } : { kind: "cancelled" };
+}
+
+async function promptMultiLoras(
+	ctx: ExtensionContext,
+	title: string,
+	available: CatalogueLora[],
+	saved: SavedLoraItem[],
+): Promise<LoraPromptOutcome> {
+	const savedScales = new Map(saved.map((item) => [item.filename.toLowerCase(), item.scale]));
+	const selectedMap = new Map<string, number>();
+
+	const buildSelectedItems = (): SavedLoraItem[] => {
+		const out: SavedLoraItem[] = [];
+		for (const lora of available) {
+			const file = lora.filename?.trim() || loraFilename(lora.path);
+			const scale = selectedMap.get(file.toLowerCase());
+			if (scale !== undefined) out.push({ filename: file, path: lora.path, scale });
+		}
+		return out;
+	};
+
+	while (true) {
+		const choices: string[] = [];
+		const actions: Array<() => LoraPromptOutcome | undefined> = [];
+
+		if (selectedMap.size === 0) {
+			if (saved.length > 0) {
+				const noun = saved.length === 1 ? "LoRA" : "LoRAs";
+				choices.push(`★ Letzte ${noun} verwenden: ${formatSavedLoraSummary(saved)}`);
+				actions.push(() => ({ kind: "selected", loras: saved }));
+			}
+			choices.push("○ Ohne LoRAs starten");
+			actions.push(() => ({ kind: "selected", loras: [] }));
+			if (saved.length > 0) {
+				choices.push(`✎ Letzte Auswahl anpassen (${saved.length} vorselektieren)`);
+				actions.push(() => {
+					for (const item of saved) selectedMap.set(item.filename.toLowerCase(), item.scale);
+					return undefined;
+				});
+			}
+		} else {
+			const currentItems = buildSelectedItems();
+			const noun = currentItems.length === 1 ? "LoRA" : "LoRAs";
+			choices.push(`▶ Mit ${currentItems.length} ${noun} starten: ${formatSavedLoraSummary(currentItems)}`);
+			actions.push(() => ({ kind: "selected", loras: currentItems }));
+			choices.push("○ Ohne LoRAs starten");
+			actions.push(() => ({ kind: "selected", loras: [] }));
+		}
+
+		for (const lora of available) {
+			const file = lora.filename?.trim() || loraFilename(lora.path);
+			const key = file.toLowerCase();
+			const activeScale = selectedMap.get(key);
+			const checked = activeScale !== undefined;
+			choices.push(`${checked ? "☑" : "☐"} ${formatAvailableLoraLabel(lora, activeScale)}`);
+			actions.push(() => {
+				if (selectedMap.has(key)) selectedMap.delete(key);
+				else selectedMap.set(key, savedScales.get(key) ?? 1.0);
+				return undefined;
+			});
+		}
+
+		const picked = await ctx.ui.select(title, choices);
+		if (!picked) return { kind: "cancelled" };
+		const idx = choices.indexOf(picked);
+		if (idx < 0) return { kind: "cancelled" };
+		const outcome = actions[idx]();
+		if (outcome) return outcome;
+	}
+}
+
+async function promptModelLoras(
+	state: GatewayState,
+	ctx: ExtensionContext,
+	model: CatalogueModel,
+): Promise<LoraPromptOutcome> {
+	if (!ctx.hasUI || !loraPromptEnabled()) return { kind: "skip" };
+	const available = await resolveAvailableLoras(model);
+	if (available.length === 0) return { kind: "skip" };
+	const saved = matchSavedLoras(state.modelLoras[model.id], available);
+	const title = `LoRAs für ${model.name} wählen`;
+	if (available.length === 1) return promptSingleLora(ctx, title, available[0], saved);
+	return promptMultiLoras(ctx, title, available, saved);
 }
 
 // ---------------------------------------------------------------------------
@@ -1547,6 +2060,8 @@ interface GatewayState {
 	/** Last non-AutoTuner (subscription/API) provider + model ID for offline AutoTuner fallback. */
 	lastExternalProvider: string | undefined;
 	lastExternalModelId: string | undefined;
+	/** Remembered last non-empty LoRA selection per AutoTuner model ID. */
+	modelLoras: Record<string, SavedLoraItem[]>;
 	/** Timestamp (ms) of the last persisted interactive model choice. */
 	updatedAt: number;
 	/** Deduplication key for persisted state writes so repeated turns avoid disk churn. */
@@ -1555,6 +2070,8 @@ interface GatewayState {
 	hasCliModelOverride: boolean;
 	/** Guard so startup restoration does not pre-warm llama-server or clobber saved state. */
 	restoringStartupModel: boolean;
+	/** Guard so command-driven `pi.setModel` and cancelled-select reverts do not re-prompt. */
+	suppressModelSelect: boolean;
 	/** Launch snapshot of the active model when reported by AutoTuner ≥ 5.3.9 / 5.7.3. */
 	activeLaunch: GatewayLaunch | undefined;
 	/** Latest known live LoRA adapters on the active server (AutoTuner ≥ 5.7.9). */
@@ -1564,18 +2081,26 @@ interface GatewayState {
 	shuttingDown: boolean;
 }
 
+function serializeModelLoras(modelLoras: Record<string, SavedLoraItem[]>): string {
+	return Object.entries(modelLoras)
+		.map(([id, list]) => `${id}=${list.map((i) => `${i.filename}:${i.scale}:${i.path ?? ""}`).join(",")}`)
+		.join(";");
+}
+
 function buildPersistedSignature(state: Pick<
 	GatewayState,
-	"lastProvider" | "lastSelectedModelId" | "lastModelId" | "lastExternalProvider" | "lastExternalModelId" | "restoreOnStart"
+	"lastProvider" | "lastSelectedModelId" | "lastModelId" | "lastExternalProvider" | "lastExternalModelId" | "restoreOnStart" | "modelLoras"
 >): string | undefined {
-	if (!state.lastProvider || !state.lastSelectedModelId) return undefined;
+	const hasModelLoras = Object.keys(state.modelLoras).length > 0;
+	if (!state.lastProvider && !state.lastModelId && !hasModelLoras) return undefined;
 	return [
-		state.lastProvider,
-		state.lastSelectedModelId,
+		state.lastProvider ?? "",
+		state.lastSelectedModelId ?? "",
 		state.lastModelId ?? "",
 		state.lastExternalProvider ?? "",
 		state.lastExternalModelId ?? "",
 		state.restoreOnStart ? "1" : "0",
+		serializeModelLoras(state.modelLoras),
 	].join("\0");
 }
 
@@ -1586,8 +2111,34 @@ function applyPersistedState(state: GatewayState, persisted: PersistedAutoTunerS
 	state.lastSelectedModelId = persisted.lastSelectedModelId;
 	state.lastExternalProvider = persisted.lastExternalProvider;
 	state.lastExternalModelId = persisted.lastExternalModelId;
+	state.modelLoras = persisted.modelLoras ? { ...persisted.modelLoras } : {};
 	state.updatedAt = persisted.updatedAt;
 	state.persistedSignature = buildPersistedSignature(state);
+}
+
+async function flushPersistedState(state: GatewayState): Promise<void> {
+	const sig = buildPersistedSignature(state);
+	if (sig && state.persistedSignature === sig) return;
+	const now = Date.now();
+	state.updatedAt = now;
+	state.persistedSignature = sig;
+	const hasLoras = Object.keys(state.modelLoras).length > 0;
+	await writePersistedState(
+		{
+			schema: 1,
+			...(state.lastModelId ? { lastModelId: state.lastModelId } : {}),
+			restoreOnStart: state.restoreOnStart,
+			...(state.lastProvider && state.lastSelectedModelId
+				? { lastProvider: state.lastProvider, lastSelectedModelId: state.lastSelectedModelId }
+				: {}),
+			...(state.lastExternalProvider && state.lastExternalModelId
+				? { lastExternalProvider: state.lastExternalProvider, lastExternalModelId: state.lastExternalModelId }
+				: {}),
+			...(hasLoras ? { modelLoras: state.modelLoras } : {}),
+			updatedAt: now,
+		},
+		state.statePath,
+	);
 }
 
 async function persistInteractiveModelChoice(state: GatewayState, provider: string, modelId: string): Promise<void> {
@@ -1604,25 +2155,37 @@ async function persistInteractiveModelChoice(state: GatewayState, provider: stri
 		state.lastExternalProvider = cleanProvider;
 		state.lastExternalModelId = cleanModelId;
 	}
-	const sig = buildPersistedSignature(state);
-	if (sig && state.persistedSignature === sig) return;
-	const now = Date.now();
-	state.updatedAt = now;
-	state.persistedSignature = sig;
-	await writePersistedState(
-		{
-			schema: 1,
-			...(state.lastModelId ? { lastModelId: state.lastModelId } : {}),
-			restoreOnStart: state.restoreOnStart,
-			lastProvider: state.lastProvider,
-			lastSelectedModelId: state.lastSelectedModelId,
-			...(state.lastExternalProvider && state.lastExternalModelId
-				? { lastExternalProvider: state.lastExternalProvider, lastExternalModelId: state.lastExternalModelId }
-				: {}),
-			updatedAt: now,
-		},
-		state.statePath,
-	);
+	await flushPersistedState(state);
+}
+
+async function persistModelLoras(
+	state: GatewayState,
+	modelId: string,
+	loras: readonly SavedLoraItem[] | null,
+): Promise<boolean> {
+	const cleanId = modelId.trim();
+	if (!cleanId) return false;
+	if (loras === null) {
+		if (!(cleanId in state.modelLoras)) return false;
+		delete state.modelLoras[cleanId];
+		await flushPersistedState(state);
+		return true;
+	}
+	// Preserve previously remembered specific LoRAs when the user does a one-off launch without LoRAs.
+	if (loras.length === 0) return false;
+	const normalized = parseSavedLoraList(loras);
+	if (!normalized || normalized.length === 0) return false;
+	// Re-insert at end to keep most-recent ordering bounded to MAX_REMEMBERED_LORA_MODELS.
+	delete state.modelLoras[cleanId];
+	state.modelLoras[cleanId] = normalized;
+	const keys = Object.keys(state.modelLoras);
+	if (keys.length > MAX_REMEMBERED_LORA_MODELS) {
+		for (const staleKey of keys.slice(0, keys.length - MAX_REMEMBERED_LORA_MODELS)) {
+			delete state.modelLoras[staleKey];
+		}
+	}
+	await flushPersistedState(state);
+	return true;
 }
 
 function loadedByPi(): boolean {
@@ -1744,6 +2307,124 @@ interface SwitchOptions {
 	runtimeId?: string;
 	forceRestart?: boolean;
 	settings?: Record<string, unknown>;
+	loras?: SavedLoraItem[];
+}
+
+function toGatewayLoraPatch(loras: readonly SavedLoraItem[]): Array<{ path: string; scale: number; enabled: boolean }> {
+	return loras.map((item) => ({
+		path: item.path?.trim() || item.filename,
+		scale: item.scale,
+		enabled: true,
+	}));
+}
+
+function adapterMatchesSavedItem(adapter: GatewayLoraAdapter, item: SavedLoraItem): boolean {
+	const itemFile = item.filename.trim().toLowerCase();
+	const itemPath = item.path?.trim().toLowerCase();
+	const aFile = (adapter.filename?.trim() || (adapter.path ? loraFilename(adapter.path) : "") || adapter.name?.trim() || "").toLowerCase();
+	const aPath = adapter.path?.trim().toLowerCase();
+	if (itemPath && aPath && itemPath === aPath) return true;
+	return Boolean(itemFile && aFile && itemFile === aFile);
+}
+
+function findMatchingLiveAdapters(
+	liveAdapters: readonly GatewayLoraAdapter[],
+	requested: readonly SavedLoraItem[],
+): Array<{ id: number; scale: number }> | undefined {
+	if (requested.length === 0) return [];
+	const matched: Array<{ id: number; scale: number }> = [];
+	const usedIds = new Set<number>();
+	for (const req of requested) {
+		const hit = liveAdapters.find((a) => !usedIds.has(a.id) && adapterMatchesSavedItem(a, req));
+		if (!hit) return undefined;
+		usedIds.add(hit.id);
+		matched.push({ id: hit.id, scale: req.scale });
+	}
+	return matched;
+}
+
+function activeLorasExactMatch(
+	liveAdapters: readonly GatewayLoraAdapter[],
+	requested: readonly SavedLoraItem[],
+): boolean {
+	const active = liveAdapters.filter((a) => a.active ?? Math.abs(a.scale) > 1e-9);
+	if (active.length !== requested.length) return false;
+	const usedIds = new Set<number>();
+	for (const req of requested) {
+		const hit = active.find(
+			(a) => !usedIds.has(a.id) && adapterMatchesSavedItem(a, req) && Math.abs(a.scale - req.scale) <= 1e-6,
+		);
+		if (!hit) return false;
+		usedIds.add(hit.id);
+	}
+	return true;
+}
+
+async function completeReusedActiveModel(
+	state: GatewayState,
+	ctx: ExtensionContext,
+	modelId: string,
+	status: GatewayStatus,
+	loras: readonly SavedLoraItem[],
+	message: string,
+): Promise<GatewayStatus> {
+	syncActiveFromStatus(state, status, ctx);
+	state.lastError = undefined;
+	if (ctx.hasUI) await persistInteractiveModelChoice(state, PROVIDER_ID, modelId);
+	if (loras.length > 0) await persistModelLoras(state, modelId, loras);
+	notifySafe(ctx, message, "info");
+	return status;
+}
+
+async function tryReuseOrHotSwapActiveModel(
+	state: GatewayState,
+	ctx: ExtensionContext,
+	modelId: string,
+	loras: readonly SavedLoraItem[],
+	signal: AbortSignal,
+): Promise<GatewayStatus | undefined> {
+	const live = await fetchStatus(state.gateway, signal).catch(() => undefined);
+	if (!live || live.status !== "ready" || live.active_model !== modelId) return undefined;
+	const liveAdapters = live.model?.lora_adapters ?? live.launch?.lora_adapters ?? [];
+	const label = modelName(state, modelId);
+
+	if (activeLorasExactMatch(liveAdapters, loras)) {
+		const loraInfo = loras.length > 0 ? ` (${formatSavedLoraSummary(loras)})` : "";
+		return completeReusedActiveModel(state, ctx, modelId, live, loras, `✅ AutoTuner: ${label} bereits aktiv${loraInfo}`);
+	}
+
+	if (liveAdapters.length === 0) return undefined;
+	const matched = findMatchingLiveAdapters(liveAdapters, loras);
+	if (!matched) return undefined;
+
+	const patchBody = loras.length === 0 ? { disable_all: true } : { adapters: matched, merge: false };
+	let updated: GatewayLoraSnapshot;
+	try {
+		updated = await updateLoraAdapters(state.gateway, patchBody, signal);
+	} catch (error) {
+		if (signal.aborted || (error instanceof AutoTunerApiError && error.code === "aborted")) throw error;
+		return undefined;
+	}
+	await updateSettings(
+		state.gateway,
+		{ lora_adapters: toGatewayLoraPatch(loras), lora_init_without_apply: false },
+		{ modelId, restart: false, signal },
+	).catch(() => undefined);
+
+	const mergedStatus: GatewayStatus = {
+		...live,
+		model: { ...(live.model ?? {}), lora_adapters: updated.adapters },
+		launch: live.launch ? { ...live.launch, lora_adapters: updated.adapters } : live.launch,
+	};
+	const loraInfo = loras.length > 0 ? formatSavedLoraSummary(loras) : "ohne LoRAs";
+	return completeReusedActiveModel(
+		state,
+		ctx,
+		modelId,
+		mergedStatus,
+		loras,
+		`⚡ AutoTuner: ${label} bereit (LoRAs live aktualisiert: ${loraInfo})`,
+	);
 }
 
 /**
@@ -1780,10 +2461,11 @@ function switchModel(
 	modelId: string,
 	options: SwitchOptions = {},
 ): Promise<GatewayStatus> {
-	const { runtimeId, forceRestart = false, settings } = options;
+	const { runtimeId, forceRestart = false, settings, loras } = options;
+	const hasExplicitSettings = Boolean((settings && Object.keys(settings).length > 0) || loras !== undefined);
 	if (
 		!forceRestart &&
-		!settings &&
+		!hasExplicitSettings &&
 		state.switching?.modelId === modelId &&
 		(state.switching.runtimeId ?? "") === (runtimeId ?? "")
 	) {
@@ -1794,34 +2476,49 @@ function switchModel(
 	const label = modelName(state, modelId);
 	const startedAt = Date.now();
 	setStatusSafe(ctx, `⏳ AutoTuner lädt ${label} …`);
-	const body: Record<string, unknown> = { model_id: modelId, timeout_s: SWITCH_TIMEOUT_S };
-	if (runtimeId) body.runtime_id = runtimeId;
-	if (forceRestart) body.force_restart = true;
-	if (settings && Object.keys(settings).length > 0) body.settings = settings;
-	const promise = gatewayRequest<GatewayStatus>(state.gateway, "POST", "/api/v1/switch", {
-		body,
-		signal: controller.signal,
-		timeoutMs: SWITCH_TIMEOUT_MS,
-	})
-		.then(async (status) => {
-			const activeId = status.active_model ?? modelId;
-			state.knownActive = activeId;
-			state.activeManagedBy = status.managed_by ?? undefined;
-			state.activeLaunch = status.launch ?? undefined;
-			state.activeLoras = status.model?.lora_adapters ?? status.launch?.lora_adapters ?? undefined;
-			state.lastError = undefined;
-			if (ctx.hasUI) {
-				await persistInteractiveModelChoice(state, PROVIDER_ID, activeId);
-			}
-			// A model that was already active before this request (started from
-			// AutoTuner's GUI or by another client) is not ours to unload on quit.
-			const activeSince = typeof status.active_since === "number" ? status.active_since * 1000 : undefined;
-			const startedByThisCall = activeSince === undefined || activeSince >= startedAt - 2_000;
-			if (status.managed_by !== "manual" && startedByThisCall) setLoadedByPi(true);
-			const seconds = Math.round((Date.now() - startedAt) / 1000);
-			notifySafe(ctx, seconds >= 2 ? `✅ AutoTuner: ${label} bereit (${seconds} s)` : `✅ AutoTuner: ${label} bereit`, "info");
-			return status;
-		})
+
+	const runSwitch = async (): Promise<GatewayStatus> => {
+		if (loras !== undefined && !forceRestart && !runtimeId && (!settings || Object.keys(settings).length === 0)) {
+			const reused = await tryReuseOrHotSwapActiveModel(state, ctx, modelId, loras, controller.signal);
+			if (reused) return reused;
+		}
+		const mergedSettings: Record<string, unknown> = { ...(settings ?? {}) };
+		if (loras !== undefined) {
+			mergedSettings.lora_adapters = toGatewayLoraPatch(loras);
+			mergedSettings.lora_init_without_apply = false;
+		}
+		const body: Record<string, unknown> = { model_id: modelId, timeout_s: SWITCH_TIMEOUT_S };
+		if (runtimeId) body.runtime_id = runtimeId;
+		if (forceRestart) body.force_restart = true;
+		if (Object.keys(mergedSettings).length > 0) body.settings = mergedSettings;
+		const status = await gatewayRequest<GatewayStatus>(state.gateway, "POST", "/api/v1/switch", {
+			body,
+			signal: controller.signal,
+			timeoutMs: SWITCH_TIMEOUT_MS,
+		});
+		const activeId = status.active_model ?? modelId;
+		state.knownActive = activeId;
+		state.activeManagedBy = status.managed_by ?? undefined;
+		state.activeLaunch = status.launch ?? undefined;
+		state.activeLoras = status.model?.lora_adapters ?? status.launch?.lora_adapters ?? undefined;
+		state.lastError = undefined;
+		if (ctx.hasUI) {
+			await persistInteractiveModelChoice(state, PROVIDER_ID, activeId);
+		}
+		if (loras && loras.length > 0) {
+			await persistModelLoras(state, activeId, loras);
+		}
+		// A model that was already active before this request (started from
+		// AutoTuner's GUI or by another client) is not ours to unload on quit.
+		const activeSince = typeof status.active_since === "number" ? status.active_since * 1000 : undefined;
+		const startedByThisCall = activeSince === undefined || activeSince >= startedAt - 2_000;
+		if (status.managed_by !== "manual" && startedByThisCall) setLoadedByPi(true);
+		const seconds = Math.round((Date.now() - startedAt) / 1000);
+		notifySafe(ctx, seconds >= 2 ? `✅ AutoTuner: ${label} bereit (${seconds} s)` : `✅ AutoTuner: ${label} bereit`, "info");
+		return status;
+	};
+
+	const promise = runSwitch()
 		.catch((error: unknown) => {
 			if (error instanceof AutoTunerApiError && POST_STOP_FAILURE_CODES.has(error.code)) {
 				// AutoTuner already stopped the previous llama-server before failing.
@@ -1903,8 +2600,8 @@ async function restoreModelInPi(
 }
 
 const USAGE = [
-	"Verwendung: /autotuner [status|models|switch <model-id> [--runtime <id>] [--restart]|lora [list|on <name> [scale]|off <name>|scale <name> <val>|apply ...|clear]|last|settings [model-id]|set <key=value ...> [--model <id>] [--restart]|reset [model-id] [--restart]|stop [--force]|runtimes|refresh|health|help]",
-	"Ohne Argument öffnet sich die Modellauswahl; /model listet dieselben Modelle unter dem Provider AutoTuner.",
+	"Verwendung: /autotuner [status|models|switch <model-id> [--runtime <id>] [--restart] [--lora <name[@scale]>|--no-lora]|lora [list|on <name> [scale]|off <name>|scale <name> <val>|apply ...|clear|forget [id]]|last|settings [model-id]|set <key=value ...> [--model <id>] [--restart]|reset [model-id] [--restart]|stop [--force]|runtimes|refresh|health|help]",
+	"Ohne Argument öffnet sich die Modellauswahl (bei verfügbaren LoRAs folgt ein 2. LoRA-Auswahlmenü); /model listet dieselben Modelle unter dem Provider AutoTuner.",
 ].join("\n");
 
 function resolveModelArgument(state: GatewayState, raw: string): string | undefined {
@@ -1932,13 +2629,45 @@ async function switchAndActivateModel(
 	if (!state.models.some((model) => model.id === modelId)) {
 		await connect(pi, state);
 	}
-	const activated = await activateInPi(pi, ctx, modelId);
+	state.suppressModelSelect = true;
+	let activated = false;
+	try {
+		activated = await activateInPi(pi, ctx, modelId);
+	} finally {
+		state.suppressModelSelect = false;
+	}
 	if (!activated) {
 		ctx.ui.notify(
 			`AutoTuner hat ${modelName(state, modelId)} geladen, aber Pi kennt das Modell nicht. /autotuner refresh und dann /model ausführen.`,
 			"warning",
 		);
 	}
+}
+
+async function rememberLiveLorasIfActive(state: GatewayState, snap: GatewayLoraSnapshot): Promise<void> {
+	const modelId = snap.model_id?.trim() || state.knownActive;
+	if (!modelId) return;
+	const active = (snap.adapters ?? [])
+		.filter((a) => a.active ?? Math.abs(a.scale) > 1e-9)
+		.map((a) => ({
+			filename: a.filename?.trim() || (a.path ? loraFilename(a.path) : a.name?.trim() || `adapter-${a.id}`),
+			...(a.path?.trim() ? { path: a.path.trim() } : {}),
+			scale: a.scale,
+		}));
+	if (active.length > 0) {
+		await persistModelLoras(state, modelId, active);
+	}
+}
+
+async function applyLiveLoraUpdate(
+	state: GatewayState,
+	ctx: ExtensionCommandContext,
+	updated: GatewayLoraSnapshot,
+): Promise<void> {
+	state.activeLoras = updated.adapters;
+	setStatusSafe(ctx, formatLoraStatusBar(updated.adapters));
+	await rememberLiveLorasIfActive(state, updated);
+	ctx.ui.notify(`⚡ LoRA live umgeschaltet:\n${formatLoraTable(updated)}`, "info");
 }
 
 async function handleLoraCommand(
@@ -1953,12 +2682,26 @@ async function handleLoraCommand(
 		ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
 		return;
 	}
+	if (action.kind === "forget") {
+		const targetId = action.modelId
+			? resolveModelArgument(state, action.modelId) ?? action.modelId
+			: state.knownActive ?? state.lastModelId;
+		if (!targetId) {
+			ctx.ui.notify("AutoTuner: Kein Modell angegeben oder aktiv. Verwendung: /autotuner lora forget [model-id]", "warning");
+			return;
+		}
+		const removed = await persistModelLoras(state, targetId, null);
+		ctx.ui.notify(
+			removed
+				? `AutoTuner: Gemerkte Start-LoRAs für ${modelName(state, targetId)} gelöscht.`
+				: `AutoTuner: Für ${modelName(state, targetId)} waren keine Start-LoRAs gespeichert.`,
+			"info",
+		);
+		return;
+	}
 	try {
 		if (action.kind === "patch") {
-			const updated = await updateLoraAdapters(state.gateway, action.body);
-			state.activeLoras = updated.adapters;
-			setStatusSafe(ctx, formatLoraStatusBar(updated.adapters));
-			ctx.ui.notify(`⚡ LoRA live umgeschaltet:\n${formatLoraTable(updated)}`, "info");
+			await applyLiveLoraUpdate(state, ctx, await updateLoraAdapters(state.gateway, action.body));
 			return;
 		}
 		const snap = await fetchLoraAdapters(state.gateway);
@@ -1986,13 +2729,48 @@ async function handleLoraCommand(
 						return { adapters: [{ id: adapter.id, scale: nextScale }], merge: true };
 					})();
 		if (!patchBody) return;
-		const updated = await updateLoraAdapters(state.gateway, patchBody);
-		state.activeLoras = updated.adapters;
-		setStatusSafe(ctx, formatLoraStatusBar(updated.adapters));
-		ctx.ui.notify(`⚡ LoRA live umgeschaltet:\n${formatLoraTable(updated)}`, "info");
+		await applyLiveLoraUpdate(state, ctx, await updateLoraAdapters(state.gateway, patchBody));
 	} catch (error) {
 		ctx.ui.notify(describeError(error, state.gateway), "error");
 	}
+}
+
+async function resolveCliLorasForModel(
+	gateway: GatewayConfig,
+	modelId: string,
+	specs: readonly SavedLoraItem[],
+): Promise<SavedLoraItem[]> {
+	const cat = await fetchCatalogue(gateway).catch(() => undefined);
+	const entry = cat?.models.find((m) => m.id === modelId);
+	if (!entry) return [...specs];
+	const available = await resolveAvailableLoras(entry);
+	if (available.length === 0) return [...specs];
+	return specs.map((spec) => {
+		const needle = (spec.path ?? spec.filename).trim().toLowerCase();
+		const exact =
+			available.find((a) => a.path.toLowerCase() === needle) ??
+			available.find((a) => (a.filename ?? loraFilename(a.path)).toLowerCase() === needle) ??
+			available.find((a) => (a.filename ?? loraFilename(a.path)).toLowerCase().includes(needle)) ??
+			available.find((a) => (a.name ?? "").toLowerCase().includes(needle));
+		if (!exact) return spec;
+		return {
+			filename: exact.filename?.trim() || loraFilename(exact.path),
+			path: exact.path,
+			scale: spec.scale,
+		};
+	});
+}
+
+async function promptLorasForModelId(
+	state: GatewayState,
+	ctx: ExtensionContext,
+	modelId: string,
+): Promise<LoraPromptOutcome> {
+	if (!ctx.hasUI || !loraPromptEnabled()) return { kind: "skip" };
+	const cat = await fetchCatalogue(state.gateway).catch(() => undefined);
+	const entry = cat?.models.find((m) => m.id === modelId);
+	if (!entry) return { kind: "skip" };
+	return promptModelLoras(state, ctx, entry);
 }
 
 async function handleInteractiveModelPicker(
@@ -2030,7 +2808,14 @@ async function handleInteractiveModelPicker(
 		);
 		return;
 	}
-	await switchAndActivateModel(pi, state, ctx, selected.id);
+	const loraOutcome = await promptModelLoras(state, ctx, selected);
+	if (loraOutcome.kind === "cancelled") {
+		ctx.ui.notify("AutoTuner: Modellstart abgebrochen.", "info");
+		return;
+	}
+	await switchAndActivateModel(pi, state, ctx, selected.id, {
+		...(loraOutcome.kind === "selected" ? { loras: loraOutcome.loras } : {}),
+	});
 }
 
 async function handleSetCommand(
@@ -2215,17 +3000,45 @@ async function dispatchAutotunerSubcommand(
 				ctx.ui.notify("AutoTuner: Noch kein zuletzt gestartetes Modell gespeichert.", "warning");
 				return;
 			}
-			await switchAndActivateModel(pi, state, ctx, targetId);
-		},
-		switch: async () => {
-			const { target: rawTarget, runtimeId, forceRestart } = parseSwitchArgs(argument);
-			if (!rawTarget) {
-				ctx.ui.notify("Verwendung: /autotuner switch <model-id> [--runtime <id>] [--restart]", "warning");
+			const loraOutcome = await promptLorasForModelId(state, ctx, targetId);
+			if (loraOutcome.kind === "cancelled") {
+				ctx.ui.notify("AutoTuner: Modellstart abgebrochen.", "info");
 				return;
 			}
-			await switchAndActivateModel(pi, state, ctx, resolveModelArgument(state, rawTarget) ?? rawTarget, {
-				runtimeId,
-				forceRestart,
+			await switchAndActivateModel(pi, state, ctx, targetId, {
+				...(loraOutcome.kind === "selected" ? { loras: loraOutcome.loras } : {}),
+			});
+		},
+		switch: async () => {
+			let parsed: ParsedSwitchArgs;
+			try {
+				parsed = parseSwitchArgs(argument);
+			} catch (error) {
+				ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
+				return;
+			}
+			if (!parsed.target) {
+				ctx.ui.notify("Verwendung: /autotuner switch <model-id> [--runtime <id>] [--restart] [--lora <name[@scale]>|--no-lora]", "warning");
+				return;
+			}
+			const resolvedId = resolveModelArgument(state, parsed.target) ?? parsed.target;
+			let loras: SavedLoraItem[] | undefined;
+			if (parsed.noLora) {
+				loras = [];
+			} else if (parsed.loras && parsed.loras.length > 0) {
+				loras = await resolveCliLorasForModel(state.gateway, resolvedId, parsed.loras);
+			} else {
+				const loraOutcome = await promptLorasForModelId(state, ctx, resolvedId);
+				if (loraOutcome.kind === "cancelled") {
+					ctx.ui.notify("AutoTuner: Modellstart abgebrochen.", "info");
+					return;
+				}
+				if (loraOutcome.kind === "selected") loras = loraOutcome.loras;
+			}
+			await switchAndActivateModel(pi, state, ctx, resolvedId, {
+				runtimeId: parsed.runtimeId,
+				forceRestart: parsed.forceRestart,
+				...(loras !== undefined ? { loras } : {}),
 			});
 		},
 		"": () => handleInteractiveModelPicker(pi, state, ctx),
@@ -2254,10 +3067,12 @@ export default async function (pi: ExtensionAPI) {
 		lastSelectedModelId: undefined,
 		lastExternalProvider: undefined,
 		lastExternalModelId: undefined,
+		modelLoras: {},
 		updatedAt: 0,
 		persistedSignature: undefined,
 		hasCliModelOverride: false,
 		restoringStartupModel: false,
+		suppressModelSelect: false,
 		activeLaunch: undefined,
 		activeLoras: undefined,
 		switching: undefined,
@@ -2378,19 +3193,60 @@ export default async function (pi: ExtensionAPI) {
 	});
 
 	pi.on("model_select", async (event, ctx) => {
-		if (state.restoringStartupModel) return;
-		if (ctx.hasUI && event.source !== "restore") {
-			await persistInteractiveModelChoice(state, event.model.provider, event.model.id);
+		if (state.restoringStartupModel || state.suppressModelSelect) return;
+		if (event.model.provider !== PROVIDER_ID) {
+			if (ctx.hasUI && event.source !== "restore") {
+				await persistInteractiveModelChoice(state, event.model.provider, event.model.id);
+			}
+			return;
 		}
-		if (event.model.provider !== PROVIDER_ID) return;
 		if (!isConfigured(state.gateway)) {
+			if (ctx.hasUI && event.source !== "restore") {
+				await persistInteractiveModelChoice(state, event.model.provider, event.model.id);
+			}
 			notifySafe(ctx, setupHint(state.gateway), "warning");
 			return;
 		}
 		// Restored sessions are not pre-warmed: a multi-gigabyte load should not
 		// start merely because a session was reopened. The first request handles it.
 		if (event.source === "restore") return;
-		switchModel(state, ctx, event.model.id).catch(() => undefined);
+
+		let selectedLoras: SavedLoraItem[] | undefined;
+		if (event.source === "set" && ctx.hasUI && loraPromptEnabled()) {
+			const loraOutcome = await promptLorasForModelId(state, ctx, event.model.id);
+			if (loraOutcome.kind === "cancelled") {
+				notifySafe(ctx, "AutoTuner: Modellstart abgebrochen.", "info");
+				if (event.previousModel) {
+					state.suppressModelSelect = true;
+					try {
+						await pi.setModel(event.previousModel);
+					} catch {
+						// Best effort revert if previous model is no longer registered.
+					} finally {
+						state.suppressModelSelect = false;
+					}
+				}
+				return;
+			}
+			if (loraOutcome.kind === "selected") {
+				selectedLoras = loraOutcome.loras;
+			}
+		} else if (event.source === "cycle" && state.modelLoras[event.model.id]?.length) {
+			selectedLoras = state.modelLoras[event.model.id];
+		}
+
+		if (ctx.hasUI) {
+			await persistInteractiveModelChoice(state, event.model.provider, event.model.id);
+			if (selectedLoras && selectedLoras.length > 0) {
+				await persistModelLoras(state, event.model.id, selectedLoras);
+			}
+		}
+		switchModel(
+			state,
+			ctx,
+			event.model.id,
+			selectedLoras !== undefined ? { loras: selectedLoras } : {},
+		).catch(() => undefined);
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
@@ -2433,6 +3289,14 @@ export default async function (pi: ExtensionAPI) {
 		description: "AutoTuner: Modelle & LoRAs über die Control-API anzeigen, laden und live umschalten",
 		getArgumentCompletions(prefix) {
 			const trimmed = prefix.trimStart();
+			const forgetSub = /^loras?\s+forget\s+/i.exec(trimmed);
+			if (forgetSub) {
+				const partial = trimmed.slice(forgetSub[0].length).toLowerCase();
+				const items = state.models
+					.filter((model) => model.id.toLowerCase().startsWith(partial) || model.name.toLowerCase().startsWith(partial))
+					.map((model) => ({ value: `lora forget ${model.id}`, label: model.id, description: model.name }));
+				return items.length > 0 ? items : null;
+			}
 			const loraSub = /^loras?\s+/i.exec(trimmed);
 			if (loraSub) {
 				const partial = trimmed.slice(loraSub[0].length).toLowerCase();
