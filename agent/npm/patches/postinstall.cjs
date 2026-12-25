@@ -181,15 +181,27 @@ function patchPiSubagentsBuiltinPruningSource(source) {
  * Recognize the inspected implementation without reintroducing the old filter.
  * Ceilings, excludes and required-child validation must still be present.
  */
+function hasNativeCeilingFilter(code) {
+  if (code.includes(".filter((tool) => !allowedToolSet || allowedToolSet.has(tool))")) return true;
+  return code.includes("const ceilingAllows = (tool) => !allowedToolSet || allowedToolSet.has(tool)")
+    && code.includes(".filter(ceilingAllows)");
+}
+
+function hasNativeExclusionFilter(code) {
+  return code.includes("const effectiveDeclaredBuiltinTools = declaredBuiltinTools.filter((tool) => !excludedToolSet.has(tool));")
+    || code.includes("const effectiveDeclaredBuiltinTools = expandSubagentTools(declaredBuiltinTools).filter((tool) => (!allowedToolSet || allowedToolSet.has(tool)) && !excludedToolSet.has(tool));");
+}
+
 function hasNativePiSubagentsToolPlan(source) {
   const code = source.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, "").replace(/\s+/g, " ");
-  return /export function resolvePiLaunchToolPlan\(/.test(code)
-    && !/getHostBuiltinToolNames|hostAvailableSet|hostAvailableBuiltinTools/.test(code)
-    && code.split("const declaredBuiltinTools = ceilingFilteredBuiltinTools;").length === 2
-    && code.includes(".filter((tool) => !allowedToolSet || allowedToolSet.has(tool))")
-    && code.includes("const effectiveDeclaredBuiltinTools = declaredBuiltinTools.filter((tool) => !excludedToolSet.has(tool));")
-    && code.includes("const requiredChildTools = explicitToolAllowlist")
-    && code.includes("input.tools !== undefined ? effectiveDeclaredBuiltinTools : []");
+  const required = [
+    "const requiredChildTools = explicitToolAllowlist",
+    "input.tools !== undefined ? effectiveDeclaredBuiltinTools : []",
+  ];
+  if (!/export function resolvePiLaunchToolPlan\(/.test(code)) return false;
+  if (/getHostBuiltinToolNames|hostAvailableSet|hostAvailableBuiltinTools/.test(code)) return false;
+  if (code.split("const declaredBuiltinTools = ceilingFilteredBuiltinTools;").length !== 2) return false;
+  return required.every((snippet) => code.includes(snippet)) && hasNativeCeilingFilter(code) && hasNativeExclusionFilter(code);
 }
 
 function patchPiSubagentsHostTools(packageRoot = path.join(__dirname, "..", "node_modules", "pi-subagents")) {

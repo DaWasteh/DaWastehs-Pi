@@ -10,4 +10,4 @@ Plan or resume this complex task: ${ARGUMENTS:-the current user request}.
 4. Update the active step immediately after each verified completion or blocker and before compaction, handoff, or session branching. Never mark failed or partial work complete.
 5. Use Pi's native `/tree` to explore an alternative from the last sound decision. Before navigating, update `PLAN.md` and inspect `git status`: session branches change conversation context but do not restore shared files.
 6. Use `/fork` or `/clone` only when a separate session is useful. Concurrent writers require isolated worktrees; otherwise keep one writer.
-7. Prefer existing code, platform features, and installed dependencies. Add the smallest complete change, without removing validation, security, accessibility, or data-loss handling.
+7. Prefer existing code, platform features, and installed dependencies. Add the smallest complete change, without removing validation, security, accessibility, data-loss handling, or visual/UI craft on user-facing surfaces.

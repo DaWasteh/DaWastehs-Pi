@@ -1760,7 +1760,7 @@ async function readLocalGgufLoraHeader(filePath: string): Promise<CatalogueLora 
 		const info = await stat(filePath);
 		if (!info.isFile() || info.size < 32) return undefined;
 		const readLen = Math.min(info.size, MAX_GGUF_HEADER_BYTES);
-		const buf = Buffer.allocUnsafe(readLen);
+		const buf = Buffer.alloc(readLen);
 		handle = await open(filePath, "r");
 		const { bytesRead } = await handle.read(buf, 0, readLen, 0);
 		if (bytesRead < 24 || buf.subarray(0, 4).toString("ascii") !== "GGUF") return undefined;

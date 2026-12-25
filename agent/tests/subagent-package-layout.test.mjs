@@ -79,6 +79,25 @@ test("native-plan recognition requires ceilings, exclusions and child validation
  ]) assert.equal(patches.hasNativePiSubagentsToolPlan(changed), false);
 });
 
+test("native-plan recognition accepts pi-subagents 0.91.0 ceilingAllows + expandSubagentTools while rejecting weakened forms", () => {
+ const nativePlan091 = `export function resolvePiLaunchToolPlan(input) {
+  const ceilingAllows = (tool) => !allowedToolSet || allowedToolSet.has(tool) || (tool === "subagent" && [...allowedToolSet].some(isSubagentToolName));
+  const ceilingFilteredBuiltinTools = requestedBuiltinTools.filter(ceilingAllows);
+  const declaredBuiltinTools = ceilingFilteredBuiltinTools;
+  const effectiveDeclaredBuiltinTools = expandSubagentTools(declaredBuiltinTools).filter((tool) => (!allowedToolSet || allowedToolSet.has(tool)) && !excludedToolSet.has(tool));
+  const requiredChildTools = explicitToolAllowlist
+   ? [...(input.tools !== undefined ? effectiveDeclaredBuiltinTools : [])] : [];
+  return requiredChildTools;
+ }`;
+ assert.equal(patches.hasNativePiSubagentsToolPlan(nativePlan091), true);
+ for (const changed of [
+  nativePlan091.replace(".filter(ceilingAllows)", ""),
+  nativePlan091.replace("!excludedToolSet.has(tool)", "true"),
+  nativePlan091.replace("input.tools !== undefined ? effectiveDeclaredBuiltinTools : []", "[]"),
+  nativePlan091 + "\nconst hostAvailableSet = new Set();",
+ ]) assert.equal(patches.hasNativePiSubagentsToolPlan(changed), false);
+});
+
 test("legacy JS UUID repair needs an existing crypto import and a unique assignment", async () => {
  await fixture(async (root) => {
   const target = join(root, "src/runs/foreground/subagent-executor.js");

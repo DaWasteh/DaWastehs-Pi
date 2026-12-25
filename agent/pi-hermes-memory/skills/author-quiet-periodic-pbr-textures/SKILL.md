@@ -1,14 +1,14 @@
 ---
 name: "author-quiet-periodic-pbr-textures"
-description: "Create original low-contrast tileable albedo/normal maps with deterministic seam and import checks. Do not use for non-tiling hero assets, baked lighting, or final scene visual sign-off."
-version: 2
+description: "Author quiet low-frequency periodic terrain PBR maps (such as snow or uniform ground) with wrap-seam and import checks. Do not use for hero props, expressive/stylized materials, UI art, baked lighting, or final scene visual sign-off."
+version: 3
 created: "2026-10-02"
-updated: "2026-12-19"
+updated: "2026-12-25"
 skill-governor-tier: auto
 skill-governor-risk: low
 ---
 ## When to Use
-Use for original procedural quiet snow or other low-feature tiling PBR maps. Explicit task requirements and repository conventions override these defaults. This is component texture validation, not final in-game visual acceptance.
+Use only when generating quiet, low-feature repeating background or terrain PBR maps (such as snowfields or uniform ground) where visible tiling must stay suppressed. Explicit task requirements and repository conventions override these defaults; never apply low-contrast flattening to hero props, architectural surfaces, stylized art, or UI assets. This is component texture validation, not final in-game visual acceptance.
 
 ## Procedure
 1. Define physical tile size, sRGB albedo mean/range/contrast limits and linear tangent-space normal convention before generation.

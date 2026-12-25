@@ -526,29 +526,24 @@ warning and the second model/control path. AutoTuner's model catalog, loading,
 readiness checks, proxy, runtime selection and thinking budgets are unchanged.
 **llama.cpp itself remains required** and continues to be managed by AutoTuner.
 
-### Global engineering guideline: Ponytail
+### Optional optimizer mode: Ponytail (off by default since v4.4)
 
-`pix.json` now starts every session with pix-optimizer's **Ponytail** mode at
-level `full` (the "lazy senior developer" ruleset adapted from
-DietrichGebert/ponytail): stdlib and native features first, no speculative
-abstractions, the shortest diff that works, deliberate shortcuts marked with a
-`ponytail:` comment, and explicit safety floors that must never be simplified
-away (validation at trust boundaries, error handling that prevents data loss,
-security, accessibility, one runnable check for non-trivial logic). The runtime
-toggle `/optimizer ponytail <level>` still persists overrides to
-`optimizer.json`.
+`pix.json` starts sessions with pix-optimizer's **Ponytail** mode set to
+`"off"` by default. Previously (`"ponytail": "full"`), pix-optimizer prepended
+its "lazy senior developer" prompt (*"The best code is the code you never
+write … write the minimum code that works … Prefer deletion to addition. Prefer
+boring code to clever code."*) to **every** turn on both Cloud and Local
+models. Because its safety carve-outs only protected validation, error
+handling, security, and accessibility—not visual/UI craft, layout aesthetics,
+typography, color hierarchy, or graphical polish—the same LLM produced
+noticeably plainer, more utilitarian UIs in Pi than in Antigravity or Claude
+Code.
 
-This matches the research the extensions are built on. The empirical study of
-skill-induced failures found that most cost regressions come from excessive
-procedure (mandatory verification checklists, heavy pipelines) and always-loaded
-skill text rather than from irrelevant skills; the misevolution and WikiSkill
-work show that persistent procedures need short, inspectable bodies with
-explicit safety floors. Ponytail encodes exactly that trade-off for the code
-the agent writes, and it lets the agent default instead of asking when a
-question is not genuinely needed. For interactive local sessions the Governor's
-compact prompt already carries the "smallest complete safe change" rule; the
-full Ponytail fragment is appended by pix-optimizer after it, which is the one
-deliberate exception to the local byte budget.
+Ponytail remains installed and can still be toggled on demand via `/pix`
+(**Optimizer** tab, persisted in `pix.json` → `optimizer`) whenever strict
+YAGNI minimalism is explicitly wanted for pure backend refactoring. For
+user-facing visual, web, desktop GUI, and game-HUD work, Pi now auto-routes
+the dedicated `agent/skills/visual-design-golden-rules/SKILL.md` skill.
 
 ### Subagent model hierarchy
 
@@ -638,6 +633,26 @@ The runtime dependency audit still reports **two pre-existing findings**:
 `hono` 4.13.1 (moderate) and `smol-toml` 1.7.0 (high). The v3.0 lockfile produces
 the same findings; this scoped repair does not remediate them. The editor-only
 production audit reports zero findings.
+
+#### v4.4: Visual & Graphical Design Skill Upgrade, Default Ponytail Off, Pi 1.11.0 Alignment & Fallow Cleanup
+
+- **Root-cause fix for degraded visual/UI output in Pi (`agent/pix.json`, `agent/prompts/plan.md`, `agent/agents/{planner,mechanic}.md`)**:
+  - Set `optimizer.ponytail` in `agent/pix.json` from `"full"` to `"off"` by default. Previously, `@xynogen/pix-optimizer` prepended its global *"lazy senior developer / minimum code that works / prefer boring code"* fragment on every Cloud and Local turn without exempting visual/UI craft, actively suppressing typography, palette, spacing, layout, and graphical polish compared to Antigravity or Claude Code on the exact same model. Ponytail remains available on demand via `/pix` → **Optimizer**.
+  - Protected visual/UI quality on user-facing surfaces in `agent/prompts/plan.md`, `agent/agents/planner.md`, and `agent/agents/mechanic.md` so focused plans and bugfixes preserve aesthetic craft, visual hierarchy, contrast, and existing styling.
+- **New global visual design skill & refined visual/GUI/PBR skills (`108` tracked skills total)**:
+  - Added `agent/skills/visual-design-golden-rules/SKILL.md` (`auto`, `low` risk, 100/100 audit score, fits under the 900 B / 1,024 B local compact prompt caps): provides cohesive aesthetic direction, semantic surface/color tokens, typography & spacing rhythm, dark/light contrast & interactive states, and DPI-aware desktop/canvas/game-HUD craft for both English and German prompts.
+  - Updated `agent/skills/html-golden-rules/SKILL.md` (`v3`) to clarify that preferring native semantic controls governs DOM/keyboard semantics—not shipping raw unstyled browser-default UIs—while keeping markup-only tasks free of unrequested `<style>`/`<script>`.
+  - Updated `agent/skills/2d-pixel-engine-golden-rules/SKILL.md` (`v3`) with crisp integer/nearest-neighbor scaling, foreground/background value separation, HUD readability, and decoupled render-only visual feedback.
+  - Updated `agent/skills/cross-platform-macos-compat/SKILL.md` (`v3`) to replace the bare *"Do not hard-code Windows fonts"* prohibition with a clean cross-platform UI/monospace font fallback stack, DPI-aware layouts, and cohesive theme styling.
+  - Narrowed `agent/pi-hermes-memory/skills/author-quiet-periodic-pbr-textures/SKILL.md` (`v3`) to quiet repeating terrain/snow maps so general PBR/hero-prop texture requests are not accidentally flattened into low-contrast featureless surfaces.
+- **Fallow static-analysis, security & code-hygiene cleanup**:
+  - Cut unused exports to `0.0%` (`0` of `58`) and resolved Fallow's #1 refactoring target (`agent/extensions/skill-governor/index.ts`, `33% → 0%` dead code) by importing `skillGovernor` and `isSpawnMissingOutput` statically in `agent/tests/skill-governor.test.mjs` and `agent/tests/v36-regressions.test.mjs`.
+  - Eliminated the sole production code clone (`dup:af7595b4` in `agent/extensions/pi-autoupdate.ts`) via `unpackExecResult`, switched `readLocalGgufLoraHeader` in `agent/extensions/autotuner.ts` from `Buffer.allocUnsafe` to zero-filled `Buffer.alloc` (`CWE-1188`), and removed all 5 dynamic `new RegExp` `CWE-1333` security candidates across `agent/extensions/skill-governor/policy.ts`, `agent/extensions/skill-governor/index.ts`, and `agent/benchmarks/skill-governor/cases.mjs` (reducing `fallow security` from `9` → `3` allowlisted `spawn`/`fetch` helpers).
+  - Kept `hasNativePiSubagentsToolPlan` in `agent/npm/patches/postinstall.cjs` modular and low-complexity (`hasNativeCeilingFilter`, `hasNativeExclusionFilter`).
+- **Pi `1.11.0` & `pi-subagents 0.91.0` alignment & hygiene**:
+  - Aligned `agent/package.json`/`agent/package-lock.json` SDK devDependencies to Pi `1.11.0`, captured the installed runtime package snapshot (`pi-subagents@0.91.0`, `pi-hermes-memory@0.14.2`, `pi-goal-x@0.39.4`, `lastChangelogVersion: "1.11.0"`, `google-ai-ultra/gemini-helium`), and gitignored volatile `agent/duckduckgo-cooldown.json`.
+  - Updated `agent/npm/patches/postinstall.cjs` (`hasNativePiSubagentsToolPlan`) to recognize `pi-subagents 0.91.0`'s `ceilingAllows` + `expandSubagentTools` planner alongside `0.70–0.90`, updated `agent/tests/installed-extensions.smoke.mjs` to exercise `subagent_agents({})` instead of removed `subagent({ action: "list" })`, and aligned `pi-model-routing` (`v10`) and `validate-local-pi-extensions` (`v7`).
+  - Added unit tests in `agent/tests/skill-governor.test.mjs` and `agent/tests/subagent-package-layout.test.mjs` covering `visual-design-golden-rules` routing/audit, narrowed PBR routing, `pix.json` default `ponytail: "off"`, and `pi-subagents 0.91.0` planner recognition.
 
 #### v4.3: Interactive LoRA Launch Menu, Per-Model LoRA Memory & Live Sidecar Discovery
 
@@ -962,7 +977,7 @@ separate discovery repair above does not change nesting.
 
 A legacy `~/.agents/teamleiter.md` was shadowing the tracked user role. The local
 migration preserves it as `teamleiter.md.pre-v3.bak` (not discovered as Markdown).
-Other installations should inspect `subagent({ action: "get", agent: "teamleiter" })`
+Other installations should inspect `subagent_agents({ agent: "teamleiter" })`
 and reconcile stale project/legacy copies, not maintain two divergent prompts.
 That machine-local backup is not part of this repository.
 

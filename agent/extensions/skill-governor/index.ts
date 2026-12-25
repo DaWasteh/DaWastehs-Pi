@@ -87,8 +87,8 @@ function compactLocalPrompt(cwd: string, byteLimit: number): string {
   return prefix + truncateUtf8(cwd, Math.max(0, byteLimit - Buffer.byteLength(prefix, "utf8")));
 }
 
-// Built from code points so the source never contains raw control characters.
-const CONTROL_CHARS = new RegExp(`[${String.fromCharCode(0)}-${String.fromCharCode(31)}${String.fromCharCode(127)}]`, "g");
+// Hex escapes avoid raw control characters in source without dynamic RegExp construction.
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/g;
 
 function compactMetadata(value: string): string {
   return value.replace(CONTROL_CHARS, (character) => {

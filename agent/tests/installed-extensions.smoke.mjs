@@ -46,12 +46,12 @@ try {
  await session.bindExtensions({ mode: "print", onError: (error) => errors.push(error) });
  assert.deepEqual(errors, [], "session_start/resources_discover errors");
  const tools = session.getAllTools();
- for (const name of ["read", "bash", "pi_update", "capability_route", "subagent", "intercom", "todo", "ask_user_question", "mcp", "web_search", "memory_search", "graphify_build", "create_goal"]) {
+ for (const name of ["read", "bash", "pi_update", "capability_route", "subagent", "subagent_agents", "intercom", "todo", "ask_user_question", "mcp", "web_search", "memory_search", "graphify_build", "create_goal"]) {
   assert.ok(tools.some((tool) => tool.name === name), `tool missing: ${name}`);
  }
  const runner = session.extensionRunner;
- for (const name of ["subagent", "todo", "get_goal", "intercom"]) {
-  const params = name === "get_goal" ? {} : { action: name === "intercom" ? "status" : "list" };
+ for (const name of ["subagent_agents", "todo", "get_goal", "intercom"]) {
+  const params = name === "get_goal" || name === "subagent_agents" ? {} : { action: name === "intercom" ? "status" : "list" };
   const result = await runner.getToolDefinition(name).execute(`smoke-${name}`, params, AbortSignal.timeout(15_000), undefined, runner.createContext());
   assert.ok(result.content?.length, `${name} did not return content`);
   assert.notEqual(result.isError, true, `${name} returned an error`);

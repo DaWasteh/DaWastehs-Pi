@@ -2,8 +2,8 @@
 name: "validate-local-pi-extensions"
 created: "2026-08-01"
 description: "Validate local Pi extensions against the installed Pi release on Pandaking. Manual-only; do not use for unrelated work."
-version: 6
-updated: "2026-12-19"
+version: 7
+updated: "2026-12-25"
 skill-governor-tier: manual
 skill-governor-risk: high
 disable-model-invocation: true
@@ -18,8 +18,8 @@ Load manually after a Pi upgrade or when `agent/extensions/*.ts` may depend on c
 4. Load every custom extension independently with `pi --no-extensions -e <path> --list-models <nonmatching-filter>` and run `npm --prefix agent run test:installed` against both the local SDK and the global Pi install to verify zero extension load errors or host-peer warnings.
 5. Run both `npm --prefix agent audit` and `npm --prefix agent/npm audit --omit=dev`; fix non-breaking runtime findings and document any remaining upstream-pinned advisories honestly.
 6. Verify post-update package checks for host peers, `pi-intercom`, `pi-subagents`, `pix-pretty`/`pix-optimizer`, `pi-hermes-memory`, and `pi-heimdall` (universal `~/.config/heimdall/config.json` on >=0.3.32). On Windows, silently validate the alarm MP3 with PowerShell `PresentationCore`/`MediaPlayer` at volume 0 when audio code changed.
-7. For `pi-subagents` compatibility and host peers, verify the tracked `agent/npm/patches/postinstall.cjs` hook is idempotent and recognizes the installed package layout without false failures.
-8. Run `git diff --check` and inspect staged diffs for secrets or volatile runtime artifacts before release.
+7. For `pi-subagents` compatibility and host peers, verify the tracked `agent/npm/patches/postinstall.cjs` hook is idempotent and recognizes the installed package layout without false failures (including `pi-subagents >= 0.91.0`'s nine focused tools, `subagent_agents({})` in `installed-extensions.smoke.mjs`, and `expandSubagentTools` in `child-tool-plan.js`).
+8. Run `git diff --check` and inspect staged diffs for secrets or volatile runtime artifacts (such as `agent/duckduckgo-cooldown.json`) before release.
 
 ## Pitfalls
 - `agent/node_modules` can stay pinned to an older Pi release while global Pi is newer; typecheck against stale declarations is not proof of compatibility.

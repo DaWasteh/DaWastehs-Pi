@@ -1,8 +1,8 @@
 ---
 name: "cross-platform-macos-compat"
 description: "Keep shipped Python, GUI, launcher, subprocess, path, and packaging code compatible with Windows 11, Ubuntu, and macOS. Use for cross-platform deliverables; do not force macOS work onto platform-specific internal tools or one-OS maintenance tasks."
-version: 2
-updated: "2026-08-17"
+version: 3
+updated: "2026-12-25"
 skill-governor-tier: auto
 skill-governor-risk: low
 ---
@@ -14,7 +14,7 @@ Use when code or instructions are intended to ship on Windows, Linux, and macOS,
 2. Prefer `pathlib.Path`, `platformdirs`, argument-vector subprocesses with `shell=False`, and `shutil.which()` over platform shell assumptions.
 3. Use Windows process groups/`CTRL_BREAK_EVENT`; on POSIX use `SIGTERM`, then bounded `SIGKILL` fallback. Preserve existing shutdown contracts.
 4. Avoid GNU-only shell behavior on macOS (BSD `sed`, `date`, `stat`, and no guaranteed `grep -P`). Prefer Python for portable automation.
-5. For GUI code, add Command-key accelerators on Darwin, portable PNG icons, and a clear Tk availability error. Do not hard-code Windows fonts.
+5. For GUI code, add Command-key accelerators on Darwin, portable PNG icons, DPI-aware layouts, and a clear Tk availability error. Do not hard-code Windows-only fonts without fallbacks: use a clean cross-platform UI/monospace font stack (e.g. Segoe UI, SF Pro Text / Helvetica Neue, Ubuntu / Noto Sans, sans-serif) and cohesive theme styling instead of dropping back to raw unstyled toolkit defaults.
 6. Route GPU work by platform: Vulkan/ROCm/DirectML on supported AMD systems, Metal/MPS on macOS, CPU fallback when necessary. Never introduce CUDA-only requirements on Pandaking.
 7. Keep LF in portable text and add a `macos-latest` CI job when macOS behavior materially changes.
 

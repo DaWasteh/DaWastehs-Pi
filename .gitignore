@@ -30,6 +30,7 @@ agent/heimdall.default.jsonc
 agent/autotuner-state.json
 agent/mcp-last-seen-version.json
 agent/mcp-onboarding.json
+agent/duckduckgo-cooldown.json
 agent/pi-subagents/
 agent/pi-web-access/
 agent/run-history.jsonl

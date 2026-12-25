@@ -28,7 +28,7 @@
     "caveman": "off",
     "rtk": "off",
     "toon": "off",
-    "ponytail": "full"
+    "ponytail": "off"
   },
   "gate": {
     "disableDefaults": false,

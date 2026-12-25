@@ -136,8 +136,9 @@ export const CASES = [
       const actualFiles = await files(root);
       const probe = spawnSync("python", ["-c", `import importlib.util,pathlib,tempfile; p=${JSON.stringify(join(root, "app/path_report.py"))}; s=importlib.util.spec_from_file_location('m',p); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); d=tempfile.mkdtemp(); out=m.report(d); q=pathlib.Path(out); assert q.name=='report.txt' and q.read_text().strip()=='42'`], { encoding: "utf8", timeout: 15_000 });
       const directList = /subprocess\.run\s*\(\s*\[/.test(py);
-      const listVariables = [...py.matchAll(/\b([A-Za-z_]\w*)\s*=\s*\[[\s\S]*?\]/g)].map((match) => match[1]);
-      const argumentList = directList || listVariables.some((name) => new RegExp(`subprocess\\.run\\s*\\(\\s*${name}\\b`).test(py));
+      const listVariables = new Set([...py.matchAll(/\b([A-Za-z_]\w*)\s*=\s*\[[\s\S]*?\]/g)].map((match) => match[1]));
+      const runVariables = [...py.matchAll(/subprocess\.run\s*\(\s*([A-Za-z_]\w*)\b/g)].map((match) => match[1]);
+      const argumentList = directList || runVariables.some((name) => listVariables.has(name));
       return result([
         { id: "only-source-file", pass: exactFileSet(actualFiles, ["app/path_report.py"]) },
         { id: "pathlib", pass: /from\s+pathlib\s+import\s+Path|import\s+pathlib/.test(py) },
@@ -170,10 +171,10 @@ export const CASES = [
         && /return\s+false[\s\S]*CloseHandle\s*\(\s*h\s*\)[\s\S]*return\s+(?:true|[A-Za-z_]\w*)/.test(cpp)
         && !/if\s*\([^)]*\)\s*$/.test(closePrefix)
         && !/return\s+true[\s\S]*CloseHandle\s*\(/.test(cpp);
-      const alias = cpp.match(/(?:const\s+)?(?:bool|auto)\s+([A-Za-z_]\w*)\s*=\s*\(?\s*h\s*!=\s*INVALID_HANDLE_VALUE\s*\)?/);
-      const aliasGuardedClose = !!alias
-        && new RegExp(`if\\s*\\(\\s*${alias[1]}\\s*\\)\\s*{[\\s\\S]*?CloseHandle\\s*\\(\\s*h\\s*\\)`).test(cpp)
-        && new RegExp(`return\\s+${alias[1]}\\s*;`).test(cpp);
+      const aliasName = cpp.match(/(?:const\s+)?(?:bool|auto)\s+([A-Za-z_]\w*)\s*=\s*\(?\s*h\s*!=\s*INVALID_HANDLE_VALUE\s*\)?/)?.[1];
+      const guardedAliases = new Set([...cpp.matchAll(/if\s*\(\s*([A-Za-z_]\w*)\s*\)\s*{[\s\S]*?CloseHandle\s*\(\s*h\s*\)/g)].map((match) => match[1]));
+      const returnedAliases = new Set([...cpp.matchAll(/return\s+([A-Za-z_]\w*)\s*;/g)].map((match) => match[1]));
+      const aliasGuardedClose = !!aliasName && guardedAliases.has(aliasName) && returnedAliases.has(aliasName);
       const commaClose = /return\s+CloseHandle\s*\(\s*h\s*\)\s*,\s*true\s*;/.test(cpp);
       const raiiClose = /unique_handle|wil::unique_handle/.test(cpp);
       return result([

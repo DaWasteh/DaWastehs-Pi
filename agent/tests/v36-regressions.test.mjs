@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { isSpawnMissingOutput } from "../extensions/post-edit-validation.ts";
 
 const patches = createRequire(import.meta.url)("../npm/patches/postinstall.cjs");
 
@@ -106,7 +107,7 @@ test("post-edit-validation handles Pi 1.5+/1.6 spawn ENOENT stderr, truncated ou
   const root = await mkdtemp(join(tmpdir(), "post-edit-v36-"));
   t.after(() => rm(root, { recursive: true, force: true }));
 
-  const { default: postEditValidation, isSpawnMissingOutput } = await import(`../extensions/post-edit-validation.ts?v36=${Date.now()}`);
+  const { default: postEditValidation } = await import(`../extensions/post-edit-validation.ts?v36=${Date.now()}`);
   assert.equal(isSpawnMissingOutput("", ""), true);
   assert.equal(isSpawnMissingOutput("", "spawn python ENOENT"), true);
   assert.equal(isSpawnMissingOutput("", "SyntaxError: invalid syntax"), false);

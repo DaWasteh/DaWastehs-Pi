@@ -4,6 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import skillGovernor from "../extensions/skill-governor/index.ts";
 import { auditSkillText, parseFrontmatterField, positiveDescriptionText, rankSkills } from "../extensions/skill-governor/policy.ts";
 
 function skillText(name, description, extra = "") {
@@ -33,9 +34,9 @@ async function setup(config = {}) {
     routing: { maxSkills: 3, maxSkillsLocal: 1, maxLocalSystemPromptBytes: 900, minScore: 2 },
     localTools: { enabled: true, interactiveOnly: true, keep: ["read", "bash", "edit", "write", "capability_route", "dangerous_tool"], blocked: ["skill_manage", "dangerous_tool"] }, ...config })); return root;
 }
-async function loadGovernor(root, suffix, initial) {
+async function loadGovernor(root, _suffix, initial) {
   const previous = process.env.PI_CODING_AGENT_DIR; process.env.PI_CODING_AGENT_DIR = root; const mock = mockPi(initial);
-  const module = await import(`../extensions/skill-governor/index.ts?${suffix}=${Date.now()}`); module.default(mock.api);
+  skillGovernor(mock.api);
   return { mock, restore() { if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous; } };
 }
 async function start(mock, ctx, skills = [], prompt = "parser", options = {}) {
@@ -268,4 +269,54 @@ test("query-residual submodular diversity reranking prefers complementary skills
   assert.equal(ranked.length, 3);
   assert.equal(ranked[0].skill.name, "comfyui-rdna4-alpha");
   assert.equal(ranked[1].skill.name, "powershell-windows-scripting", "complementary skill covering uncovered prompt terms should beat redundant ComfyUI siblings");
+});
+
+test("visual-design-golden-rules audits cleanly, routes EN/DE UI design prompts, and PBR quiet-terrain skill avoids hero-prop false matches", async () => {
+  const agentDir = fileURLToPath(new URL("../", import.meta.url));
+  const visualPath = join(agentDir, "skills", "visual-design-golden-rules", "SKILL.md");
+  const visualText = await readFile(visualPath, "utf8");
+  const visualAudit = auditSkillText(visualText, { scope: "global", maxChars: 6000 });
+  assert.equal(visualAudit.pass, true);
+  assert.deepEqual(visualAudit.findings, []);
+  assert.equal(visualAudit.score, 100);
+
+  const pbrPath = join(agentDir, "pi-hermes-memory", "skills", "author-quiet-periodic-pbr-textures", "SKILL.md");
+  const pbrText = await readFile(pbrPath, "utf8");
+  const catalog = [
+    createSkill(
+      parseFrontmatterField(visualText, "name"),
+      parseFrontmatterField(visualText, "description"),
+      visualPath,
+    ),
+    createSkill(
+      parseFrontmatterField(pbrText, "name"),
+      parseFrontmatterField(pbrText, "description"),
+      pbrPath,
+    ),
+  ];
+
+  assert.equal(
+    rankSkills("Design a polished PyQt6 desktop GUI layout with crisp typography", catalog, 2, 3)[0]?.skill.name,
+    "visual-design-golden-rules",
+  );
+  assert.equal(
+    rankSkills("Schöne moderne Web-UI Gestaltung mit gutem Kontrast und CSS", catalog, 2, 3)[0]?.skill.name,
+    "visual-design-golden-rules",
+  );
+  assert.deepEqual(rankSkills("Fix SQLite lock timeout in Python CLI", catalog, 2, 3), []);
+  assert.equal(
+    rankSkills("Create original albedo and normal material for a stylized hero prop", catalog, 2, 3).some((row) => row.skill.name === "author-quiet-periodic-pbr-textures"),
+    false,
+  );
+  assert.match(pbrText, /never apply low-contrast flattening to hero props/);
+  assert.equal(
+    rankSkills("Author quiet periodic terrain snow PBR maps with wrap-seam checks", catalog, 2, 3)[0]?.skill.name,
+    "author-quiet-periodic-pbr-textures",
+  );
+});
+
+test("pix.json keeps ponytail off by default so global lazy-dev prompts do not degrade visual/UI design", async () => {
+  const agentDir = fileURLToPath(new URL("../", import.meta.url));
+  const pix = JSON.parse(await readFile(join(agentDir, "pix.json"), "utf8"));
+  assert.equal(pix.optimizer?.ponytail, "off");
 });

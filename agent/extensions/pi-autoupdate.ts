@@ -788,6 +788,15 @@ export default async function (pi: ExtensionAPI) {
     });
   }
 
+  function unpackExecResult(
+    result: { code?: number; stdout?: string; stderr?: string },
+  ): { exitCode: number; output: string } {
+    return {
+      exitCode: result.code ?? 0,
+      output: `${result.stdout ?? ""}\n${result.stderr ?? ""}`.trim(),
+    };
+  }
+
   async function runNpm(
     npmRoot: string,
     npmArgs: string[],
@@ -802,11 +811,8 @@ export default async function (pi: ExtensionAPI) {
       const result = process.platform === "win32"
         ? await execUpdateCommand(command, args, { cwd: npmRoot, timeoutMs, signal })
         : await pi.exec(command, args, { cwd: npmRoot, timeout: timeoutMs, signal });
-      const stdout = (result as any).stdout ?? "";
-      const stderr = (result as any).stderr ?? "";
-      const exitCode = (result as any).code ?? 0;
-      const output = (stdout + "\n" + stderr).trim();
-      return { success: exitCode === 0, output: String(output).slice(0, 4000) };
+      const { exitCode, output } = unpackExecResult(result);
+      return { success: exitCode === 0, output: output.slice(0, 4000) };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       return { success: false, output: `Could not launch npm in ${npmRoot}: ${msg}` };
@@ -1106,10 +1112,9 @@ export default async function (pi: ExtensionAPI) {
       const result = process.platform === "win32"
         ? await execUpdateCommand(command, args, { timeoutMs, signal })
         : await pi.exec(command, args, { timeout: timeoutMs, signal });
-      const stdout = (result as any).stdout ?? "";
-      const stderr = (result as any).stderr ?? "";
-      const exitCode = (result as any).code ?? 0;
-      let output = (stdout + "\n" + stderr).trim();
+      const unpacked = unpackExecResult(result);
+      const exitCode = unpacked.exitCode;
+      let output = unpacked.output;
 
       if (exitCode !== 0 && process.platform === "win32") {
         if (output.includes("EBUSY") || output.includes("EPERM") || output.includes("locked")) {
@@ -1119,7 +1124,7 @@ export default async function (pi: ExtensionAPI) {
             `from a fresh terminal (as Administrator if needed).`;
         }
       }
-      return { success: exitCode === 0, output: String(output).slice(0, 4000) };
+      return { success: exitCode === 0, output: output.slice(0, 4000) };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       return {

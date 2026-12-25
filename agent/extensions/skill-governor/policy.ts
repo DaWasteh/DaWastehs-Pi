@@ -49,12 +49,16 @@ export function parseFrontmatterField(text: string, field: string): string | und
   if (!text.startsWith("---")) return undefined;
   const end = text.indexOf("\n---", 3);
   if (end < 0) return undefined;
-  const escaped = field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const match = text.slice(3, end).match(new RegExp(`^${escaped}:\\s*(.*)$`, "mi"));
-  const value = match?.[1].trim();
-  if (!value) return value;
-  const quote = value[0];
-  return (quote === "\"" || quote === "'") && value.endsWith(quote) ? value.slice(1, -1) : value;
+  const target = field.toLowerCase();
+  for (const line of text.slice(3, end).split(/\r?\n/)) {
+    const colon = line.indexOf(":");
+    if (colon < 0 || line.slice(0, colon).toLowerCase() !== target) continue;
+    const value = line.slice(colon + 1).trim();
+    if (!value) return value;
+    const quote = value[0];
+    return (quote === "\"" || quote === "'") && value.length >= 2 && value.endsWith(quote) ? value.slice(1, -1) : value;
+  }
+  return undefined;
 }
 
 function stripFrontmatter(text: string): string {
